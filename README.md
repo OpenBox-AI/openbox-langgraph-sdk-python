@@ -178,8 +178,9 @@ A deliberate refusal from Core (HTTP 401/402/403, or a body with `refusal: true`
 such as `EVALUATION_CAP_REACHED`) always blocks, whatever `on_api_error` says, and
 is never retried. On a standalone `GovernanceClient` it raises
 `GovernanceBlockedError` with `refusal_reason`, `status_code` and `upgrade_url`.
-Outages (5xx, timeouts, network errors) are retried with backoff inside the
-client's timeout, then follow `on_api_error`; other 4xx are not retried. Every
+The first attempt keeps the full per-request timeout; outages (5xx, timeouts,
+network errors) are retried with backoff only in whatever that timeout has left,
+then follow `on_api_error`; other 4xx are not retried. Every
 fail-open is logged at ERROR: "OpenBox governance unavailable — action allowed
 without policy evaluation (fail_open)".
 

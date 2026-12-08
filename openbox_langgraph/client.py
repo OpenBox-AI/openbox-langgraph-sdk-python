@@ -51,7 +51,7 @@ _SDK_IDENTIFIER = f"openbox-langgraph-python-v{_SDK_PACKAGE_VERSION}"
 _logger = logging.getLogger(__name__)
 
 # Pauses between attempts when Core is unavailable (5xx, timeout, network).
-# Attempts stop early when the next one would not fit in the client's timeout.
+# The first attempt always gets the full timeout; retries only use what it left.
 _RETRY_BACKOFF_SECONDS = (0.2, 0.4, 0.8)
 _REFUSAL_STATUSES = (401, 402, 403)
 _EVALUATE_PATH = "/api/v1/governance/evaluate"
@@ -624,20 +624,24 @@ class GovernanceClient:
     async def _apost(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """POST to Core on this client's own transport and return the 2xx body.
 
-        A refusal raises at once. An outage (5xx, timeout, network) is retried
-        with backoff inside the client's timeout budget, each attempt freshly
-        signed; what is still failing raises ``_CoreUnavailable`` for the
-        caller's ``on_api_error`` policy. Other 4xx are not retried.
+        A refusal raises at once. The first attempt gets the full per-request
+        timeout, so a slow Core answers exactly as before. An outage (5xx,
+        timeout, network) is retried with backoff only in whatever is left of
+        that timeout — in practice after fast failures (reset, refused, 5xx);
+        each attempt is freshly signed. What is still failing raises
+        ``_CoreUnavailable`` for the caller's ``on_api_error`` policy. Other 4xx
+        are not retried.
         """
         body = _json_body(payload)
         deadline = time.monotonic() + self._timeout
+        attempt_timeout = self._timeout  # the first attempt keeps the full per-request timeout
         for backoff in (*_RETRY_BACKOFF_SECONDS, None):
             try:
                 response = await self._get_client().post(
                     f"{self._api_url}{path}",
                     headers=self._headers(method="POST", pathname=path, body=body),
                     content=body,
-                    timeout=max(deadline - time.monotonic(), 0.001),
+                    timeout=attempt_timeout,
                 )
                 return _response_body(response)
             except _CoreUnavailable as e:
@@ -647,19 +651,21 @@ class GovernanceClient:
             except Exception as e:
                 failure = _CoreUnavailable(f"Governance API unreachable: {e}", retry=True)
             await asyncio.sleep(_retry_pause(failure, backoff, deadline))
+            attempt_timeout = max(deadline - time.monotonic(), 0.001)  # retries get what is left
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Blocking :meth:`_apost`."""
         body = _json_body(payload)
         deadline = time.monotonic() + self._timeout
+        attempt_timeout = self._timeout  # the first attempt keeps the full per-request timeout
         for backoff in (*_RETRY_BACKOFF_SECONDS, None):
             try:
                 response = self._get_sync_client().post(
                     f"{self._api_url}{path}",
                     headers=self._headers(method="POST", pathname=path, body=body),
                     content=body,
-                    timeout=max(deadline - time.monotonic(), 0.001),
+                    timeout=attempt_timeout,
                 )
                 return _response_body(response)
             except _CoreUnavailable as e:
@@ -669,6 +675,7 @@ class GovernanceClient:
             except Exception as e:
                 failure = _CoreUnavailable(f"Governance API unreachable: {e}", retry=True)
             time.sleep(_retry_pause(failure, backoff, deadline))
+            attempt_timeout = max(deadline - time.monotonic(), 0.001)  # retries get what is left
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _forget_failed_event(self, event: LangChainGovernanceEvent, event_type: str) -> None:

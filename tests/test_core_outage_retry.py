@@ -8,7 +8,10 @@ logged at ERROR so an unevaluated action is never silent.
 from __future__ import annotations
 
 import base64
+import http.server
+import json
 import logging
+import threading
 import time
 
 import httpx
@@ -121,6 +124,66 @@ async def test_retries_stay_inside_the_timeout_budget(monkeypatch):
 
     assert time.monotonic() - started < 0.5
     assert len(requests) == 2  # the 0.4s pause after attempt 2 would overrun the budget
+
+
+@pytest.fixture
+def slow_core():
+    """A real local Core stand-in that answers ALLOW after ``delay`` seconds."""
+    hits: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        delay = 0.0
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            hits.append(self.path)
+            time.sleep(Handler.delay)
+            payload = json.dumps({"verdict": "allow"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}", Handler, hits
+    server.shutdown()
+    server.server_close()
+
+
+async def test_slow_core_inside_the_timeout_answers_on_the_first_attempt(slow_core):
+    """The first attempt keeps the full timeout: a Core slower than any share
+    of it, but inside it, must answer — not be cut off and failed open."""
+    url, handler, hits = slow_core
+    handler.delay = 0.6
+    client = GovernanceClient(api_url=url, api_key="obx_test_abc", timeout=1.0)
+    client._client = httpx.AsyncClient(trust_env=False)
+    client._sync_client = httpx.Client(trust_env=False)
+
+    result = await client.evaluate_event(_event())
+    sync_result = client.evaluate_event_sync(_event("act-2"))
+    await client.close()
+
+    assert result is not None and result.verdict == Verdict.ALLOW
+    assert sync_result is not None and sync_result.verdict == Verdict.ALLOW
+    assert len(hits) == 2, "a slow answer inside the timeout was retried"
+
+
+async def test_first_attempt_gets_the_full_timeout_and_retries_only_the_rest():
+    client, requests = _client(
+        [httpx.Response(503), httpx.Response(200, json={"verdict": "allow"})], timeout=5.0
+    )
+
+    await client.evaluate_event(_event())
+    await client.close()
+
+    first, retry = (r.extensions["timeout"]["read"] for r in requests)
+    assert first == 5.0
+    assert 0 < retry < 5.0
 
 
 async def test_each_retry_is_freshly_signed():

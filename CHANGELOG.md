@@ -12,8 +12,8 @@
   ToolNode-binding and trace-fallback paths, so an `activity_input[0]` rule
   no longer blocks a permitted tool through its own file/HTTP/DB hooks.
 - Block on Core refusals (401/402/403 or `refusal: true`) regardless of
-  `on_api_error`, without retrying; retry outages inside the timeout; log every
-  fail-open at ERROR.
+  `on_api_error`, without retrying. Retry outages only in what the full-timeout
+  first attempt left of the timeout. Log every fail-open at ERROR.
 
 ## 1.2.0
 
