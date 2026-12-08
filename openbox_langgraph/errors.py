@@ -36,6 +36,8 @@ class OpenBoxInsecureURLError(OpenBoxError):
 def _raise_core_error(exc: Exception) -> NoReturn:
     """Keep base-SDK auth/configuration failures in this SDK's public hierarchy."""
     from openbox_core.errors import GovernanceAPIError as CoreGovernanceAPIError
+    from openbox_core.errors import GovernanceBlockedError as CoreGovernanceBlockedError
+    from openbox_core.errors import GovernanceHaltError as CoreGovernanceHaltError
     from openbox_core.errors import OpenBoxAuthError as CoreOpenBoxAuthError
     from openbox_core.errors import OpenBoxConfigError as CoreOpenBoxConfigError
     from openbox_core.errors import OpenBoxNetworkError as CoreOpenBoxNetworkError
@@ -49,11 +51,24 @@ def _raise_core_error(exc: Exception) -> NoReturn:
         raise OpenBoxNetworkError(str(exc)) from exc
     if isinstance(exc, CoreOpenBoxConfigError):
         raise OpenBoxConfigError(str(exc)) from exc
+    if isinstance(exc, CoreGovernanceHaltError):
+        raise GovernanceHaltError(str(exc)) from exc
+    if isinstance(exc, CoreGovernanceBlockedError):
+        blocked = GovernanceBlockedError(str(exc))
+        # A refusal from Core keeps its code, status and upgrade link.
+        for name in ("refusal_reason", "status_code", "upgrade_url"):
+            setattr(blocked, name, getattr(exc, name, None))
+        raise blocked from exc
     raise exc
 
 
 class GovernanceBlockedError(OpenBoxError):
-    """Raised when governance returns a BLOCK or HALT verdict.
+    """Raised when governance returns a BLOCK or HALT verdict, or Core refuses
+    to evaluate (HTTP 401/402/403 or a ``refusal: true`` body).
+
+    For a refusal, ``refusal_reason`` carries Core's stable code (for example
+    ``EVALUATION_CAP_REACHED``), ``status_code`` the HTTP status and
+    ``upgrade_url`` the billing link when Core sends one.
 
     Supports two calling conventions:
 
@@ -75,6 +90,9 @@ class GovernanceBlockedError(OpenBoxError):
     ) -> None:
         from openbox_langgraph.types import Verdict  # lazy to avoid circular
 
+        self.refusal_reason: str | None = None
+        self.status_code: int | None = None
+        self.upgrade_url: str | None = None
         _HOOK_VERDICTS = ("block", "halt", "require_approval", "stop")
         is_hook_call = verdict_or_reason in _HOOK_VERDICTS
 

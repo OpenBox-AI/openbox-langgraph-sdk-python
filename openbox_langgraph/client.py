@@ -12,11 +12,12 @@ from openbox_core.client import check_expiration
 from openbox_core.contracts.results import EvaluationResult
 from openbox_core.contracts.results import Verdict as _CoreVerdict
 from openbox_core.errors import ContractError as _CoreContractError
-from openbox_core.errors import GovernanceAPIError as _CoreGovernanceAPIError
 from openbox_core.errors import OpenBoxConfigError as _CoreOpenBoxConfigError
+from openbox_core.errors import OpenBoxError as _CoreOpenBoxError
 
 from openbox_langgraph.core_events import to_envelope
 from openbox_langgraph.errors import (
+    GovernanceBlockedError,
     OpenBoxConfigError,
     OpenBoxError,
     OpenBoxNetworkError,
@@ -43,6 +44,56 @@ if TYPE_CHECKING:
 
 _SDK_PACKAGE_VERSION = "1.2.0"
 _SDK_IDENTIFIER = f"openbox-langgraph-python-v{_SDK_PACKAGE_VERSION}"
+
+_REFUSAL_STATUSES = (401, 402, 403)
+_EVALUATE_PATH = "/api/v1/governance/evaluate"
+_APPROVAL_PATH = "/api/v1/governance/approval"
+
+
+class _CoreUnavailable(Exception):
+    """Core gave no usable answer; the caller applies ``on_api_error``."""
+
+
+def _refusal_error(status: int, body: Any) -> GovernanceBlockedError | None:
+    """Core's deliberate refusal to evaluate, or ``None`` for any other response.
+
+    A refusal is HTTP 401/402/403, or any body with ``refusal: true``. It always
+    blocks: it is never retried and ``on_api_error`` never applies, because the
+    same request keeps getting the same answer until a key, plan or licence
+    changes. The body is read leniently; without one the status alone decides.
+    """
+    fields = body if isinstance(body, dict) else {}
+    if status not in _REFUSAL_STATUSES and str(fields.get("refusal")).lower() not in ("true", "1"):
+        return None
+    code = fields.get("refusal_reason")
+    message = fields.get("message")
+    upgrade_url = fields.get("upgrade_url")
+    text = f"OpenBox Core refused the request (HTTP {status}{f', {code}' if code else ''})"
+    if message:
+        text += f": {message}"
+    if upgrade_url:
+        text += f" Upgrade: {upgrade_url}"
+    error = GovernanceBlockedError(text)
+    error.refusal_reason = str(code) if code else None
+    error.status_code = status
+    error.upgrade_url = str(upgrade_url) if upgrade_url else None
+    return error
+
+
+def _response_body(response: httpx.Response) -> dict[str, Any]:
+    """The JSON object of a 2xx response; raise the refusal or the failure otherwise."""
+    try:
+        body = response.json()
+    except Exception:
+        body = None
+    refusal = _refusal_error(response.status_code, body)
+    if refusal is not None:
+        raise refusal
+    if not response.is_success:
+        raise _CoreUnavailable(f"Governance API error: HTTP {response.status_code}")
+    if not isinstance(body, dict):
+        raise _CoreUnavailable("Governance API returned an unparseable body")
+    return body
 
 
 def _network_fallback_result(on_api_error: str, msg: str) -> GovernanceVerdictResponse | None:
@@ -136,7 +187,9 @@ async def _gate_evaluate(
         result = await gate.aevaluate(to_envelope(event))
     except _CoreContractError:
         return None
-    except (_CoreGovernanceAPIError, _CoreOpenBoxConfigError) as e:
+    except _CoreOpenBoxError as e:
+        # Auth, refusal or a fail_closed outage: the base SDK already applied
+        # its policy. Never launder one of its errors into a fail-open ALLOW.
         _raise_core_error(e)
     except Exception as e:
         return _network_fallback_result(on_api_error, f"Governance gate error: {e}")
@@ -400,36 +453,20 @@ class GovernanceClient:
         if self._core_client is not None:
             try:
                 result = await self._core_client.aevaluate(payload)
-            except (_CoreOpenBoxConfigError, _CoreGovernanceAPIError) as exc:
+            except _CoreOpenBoxError as exc:
                 self._forget_failed_event(event, server_event_type)
                 _raise_core_error(exc)
             return _collapse_client_synthesized_fallback(result)
 
         try:
-            client = self._get_client()
-            body = _json_body(payload)
-            response = await client.post(
-                f"{self._api_url}/api/v1/governance/evaluate",
-                headers=self._headers(
-                    method="POST",
-                    pathname="/api/v1/governance/evaluate",
-                    body=body,
-                ),
-                content=body,
-            )
-
-            if not response.is_success:
-                return _network_fallback_result(
-                    self._on_api_error, f"Governance API error: HTTP {response.status_code}"
-                )
-
-            data = response.json()
+            data = await self._apost(_EVALUATE_PATH, payload)
             return _verdict_from_response_data(data)
-
-        except OpenBoxNetworkError:
-            raise
-        except Exception as e:
-            return _network_fallback_result(self._on_api_error, f"Governance API unreachable: {e}")
+        except (_CoreUnavailable, OpenBoxError) as e:
+            # Never evaluated: a resend must reach Core, not dedup to ALLOW.
+            self._forget_failed_event(event, server_event_type)
+            if isinstance(e, OpenBoxError):
+                raise
+            return _network_fallback_result(self._on_api_error, str(e))
 
     def evaluate_event_sync(
         self, event: LangChainGovernanceEvent
@@ -453,7 +490,7 @@ class GovernanceClient:
         if self._core_client is not None:
             try:
                 result = self._core_client.evaluate(payload)
-            except (_CoreOpenBoxConfigError, _CoreGovernanceAPIError) as exc:
+            except _CoreOpenBoxError as exc:
                 self._forget_failed_event(event, server_event_type)
                 _raise_core_error(exc)
             return _collapse_client_synthesized_fallback(result)
@@ -467,30 +504,14 @@ class GovernanceClient:
             )
 
         try:
-            client = self._get_sync_client()
-            body = _json_body(payload)
-            response = client.post(
-                f"{self._api_url}/api/v1/governance/evaluate",
-                headers=self._headers(
-                    method="POST",
-                    pathname="/api/v1/governance/evaluate",
-                    body=body,
-                ),
-                content=body,
-            )
-
-            if not response.is_success:
-                return _network_fallback_result(
-                    self._on_api_error, f"Governance API error: HTTP {response.status_code}"
-                )
-
-            data = response.json()
+            data = self._post(_EVALUATE_PATH, payload)
             return _verdict_from_response_data(data)
-
-        except OpenBoxNetworkError:
-            raise
-        except Exception as e:
-            return _network_fallback_result(self._on_api_error, f"Governance API unreachable: {e}")
+        except (_CoreUnavailable, OpenBoxError) as e:
+            # Never evaluated: a resend must reach Core, not dedup to ALLOW.
+            self._forget_failed_event(event, server_event_type)
+            if isinstance(e, OpenBoxError):
+                raise
+            return _network_fallback_result(self._on_api_error, str(e))
 
     async def poll_approval(self, params: ApprovalPollParams) -> ApprovalResponse | None:
         """Poll for HITL approval status.
@@ -511,28 +532,14 @@ class GovernanceClient:
             return ApprovalResponse.from_result(result) if result is not None else None
 
         try:
-            client = self._get_client()
-            body = _json_body(
+            data = await self._apost(
+                _APPROVAL_PATH,
                 {
                     "workflow_id": params.workflow_id,
                     "run_id": params.run_id,
                     "activity_id": params.activity_id,
-                }
+                },
             )
-            response = await client.post(
-                f"{self._api_url}/api/v1/governance/approval",
-                headers=self._headers(
-                    method="POST",
-                    pathname="/api/v1/governance/approval",
-                    body=body,
-                ),
-                content=body,
-            )
-
-            if not response.is_success:
-                return None
-
-            data = response.json()
             # SDK-side expiration check — run on the raw dict BEFORE parsing
             # (matches openbox_core.client.check_expiration's own call order:
             # check_expiration(data) then ApprovalResult.from_dict(data)).
@@ -542,7 +549,8 @@ class GovernanceClient:
             # "expiration not confirmed" instead of aborting the whole poll.
             check_expiration(data)
             return parse_approval_response(data)
-
+        except GovernanceBlockedError:
+            raise  # a refusal ends the wait; it is never "still pending"
         except Exception:
             return None
 
@@ -558,7 +566,7 @@ class GovernanceClient:
         if self._core_client is not None:
             try:
                 result = await self._core_client.aevaluate(payload)
-            except (_CoreOpenBoxConfigError, _CoreGovernanceAPIError) as exc:
+            except _CoreOpenBoxError as exc:
                 _raise_core_error(exc)
             if _collapse_client_synthesized_fallback(result) is None:
                 return None
@@ -572,38 +580,9 @@ class GovernanceClient:
             )
 
         try:
-            client = self._get_client()
-            body = _json_body(payload)
-            response = await client.post(
-                f"{self._api_url}/api/v1/governance/evaluate",
-                headers=self._headers(
-                    method="POST",
-                    pathname="/api/v1/governance/evaluate",
-                    body=body,
-                ),
-                content=body,
-            )
-
-            if not response.is_success:
-                if os.environ.get("OPENBOX_DEBUG") == "1":
-                    print(
-                        f"[OpenBox Debug] span hook error: HTTP {response.status_code}"
-                        f" body={response.text[:500]}"
-                    )
-                if self._on_api_error == "fail_closed":
-                    msg = f"Governance API error: HTTP {response.status_code}"
-                    raise OpenBoxNetworkError(msg)
-                return None
-
-            data = response.json()
-            return data  # type: ignore[no-any-return]
-
-        except OpenBoxNetworkError:
-            raise
-        except Exception as e:
-            if self._on_api_error == "fail_closed":
-                msg = f"Governance API unreachable: {e}"
-                raise OpenBoxNetworkError(msg) from e
+            return await self._apost(_EVALUATE_PATH, payload)
+        except _CoreUnavailable as e:
+            _network_fallback_result(self._on_api_error, str(e))
             return None
 
     @staticmethod
@@ -614,6 +593,36 @@ class GovernanceClient:
     # ─────────────────────────────────────────────────────────────
     # Private helpers
     # ─────────────────────────────────────────────────────────────
+
+    async def _apost(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST to Core on this client's own transport and return the 2xx body.
+
+        A refusal raises; any other failure raises ``_CoreUnavailable`` for the
+        caller's ``on_api_error`` policy.
+        """
+        body = _json_body(payload)
+        try:
+            response = await self._get_client().post(
+                f"{self._api_url}{path}",
+                headers=self._headers(method="POST", pathname=path, body=body),
+                content=body,
+            )
+        except Exception as e:
+            raise _CoreUnavailable(f"Governance API unreachable: {e}") from e
+        return _response_body(response)
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Blocking :meth:`_apost`."""
+        body = _json_body(payload)
+        try:
+            response = self._get_sync_client().post(
+                f"{self._api_url}{path}",
+                headers=self._headers(method="POST", pathname=path, body=body),
+                content=body,
+            )
+        except Exception as e:
+            raise _CoreUnavailable(f"Governance API unreachable: {e}") from e
+        return _response_body(response)
 
     def _forget_failed_event(self, event: LangChainGovernanceEvent, event_type: str) -> None:
         """A caller retrying a rejected event must authenticate again, never dedup to ALLOW."""
