@@ -46,6 +46,14 @@ def _unconfigured_global_state(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not get_global_config().is_configured()
 
 
+@pytest.fixture(autouse=True)
+def _fast_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Outage retries keep their attempt count but not their wall-clock pauses."""
+    monkeypatch.setattr(
+        "openbox_langgraph.client._RETRY_BACKOFF_SECONDS", (0.001, 0.002, 0.004)
+    )
+
+
 def _ensure_recording_tracer_provider() -> None:
     """Install a real (exporter-free) `TracerProvider` if none is set yet.
 

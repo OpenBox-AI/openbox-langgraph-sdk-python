@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -45,13 +48,22 @@ if TYPE_CHECKING:
 _SDK_PACKAGE_VERSION = "1.2.0"
 _SDK_IDENTIFIER = f"openbox-langgraph-python-v{_SDK_PACKAGE_VERSION}"
 
+_logger = logging.getLogger(__name__)
+
+# Pauses between attempts when Core is unavailable (5xx, timeout, network).
+# Attempts stop early when the next one would not fit in the client's timeout.
+_RETRY_BACKOFF_SECONDS = (0.2, 0.4, 0.8)
 _REFUSAL_STATUSES = (401, 402, 403)
 _EVALUATE_PATH = "/api/v1/governance/evaluate"
 _APPROVAL_PATH = "/api/v1/governance/approval"
 
 
 class _CoreUnavailable(Exception):
-    """Core gave no usable answer; the caller applies ``on_api_error``."""
+    """Core gave no usable answer; ``retry`` marks an outage worth another attempt."""
+
+    def __init__(self, message: str, *, retry: bool) -> None:
+        super().__init__(message)
+        self.retry = retry
 
 
 def _refusal_error(status: int, body: Any) -> GovernanceBlockedError | None:
@@ -90,10 +102,20 @@ def _response_body(response: httpx.Response) -> dict[str, Any]:
     if refusal is not None:
         raise refusal
     if not response.is_success:
-        raise _CoreUnavailable(f"Governance API error: HTTP {response.status_code}")
+        raise _CoreUnavailable(
+            f"Governance API error: HTTP {response.status_code}",
+            retry=response.status_code >= 500,
+        )
     if not isinstance(body, dict):
-        raise _CoreUnavailable("Governance API returned an unparseable body")
+        raise _CoreUnavailable("Governance API returned an unparseable body", retry=False)
     return body
+
+
+def _retry_pause(failure: _CoreUnavailable, backoff: float | None, deadline: float) -> float:
+    """Seconds to wait before retrying, or raise ``failure`` when no retry is left."""
+    if not failure.retry or backoff is None or time.monotonic() + backoff >= deadline:
+        raise failure
+    return backoff
 
 
 def _network_fallback_result(on_api_error: str, msg: str) -> GovernanceVerdictResponse | None:
@@ -146,6 +168,11 @@ def _collapse_client_synthesized_fallback(
     it — never silently collapsed to `None`/implicit-ALLOW.
     """
     if result.fallback_used and result.verdict is _CoreVerdict.ALLOW and not result.raw:
+        _logger.error(
+            "OpenBox governance unavailable — action allowed without policy evaluation "
+            "(fail_open): %s",
+            result.reason,
+        )
         return None
     return GovernanceVerdictResponse.from_result(result)
 
@@ -597,32 +624,52 @@ class GovernanceClient:
     async def _apost(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """POST to Core on this client's own transport and return the 2xx body.
 
-        A refusal raises; any other failure raises ``_CoreUnavailable`` for the
-        caller's ``on_api_error`` policy.
+        A refusal raises at once. An outage (5xx, timeout, network) is retried
+        with backoff inside the client's timeout budget, each attempt freshly
+        signed; what is still failing raises ``_CoreUnavailable`` for the
+        caller's ``on_api_error`` policy. Other 4xx are not retried.
         """
         body = _json_body(payload)
-        try:
-            response = await self._get_client().post(
-                f"{self._api_url}{path}",
-                headers=self._headers(method="POST", pathname=path, body=body),
-                content=body,
-            )
-        except Exception as e:
-            raise _CoreUnavailable(f"Governance API unreachable: {e}") from e
-        return _response_body(response)
+        deadline = time.monotonic() + self._timeout
+        for backoff in (*_RETRY_BACKOFF_SECONDS, None):
+            try:
+                response = await self._get_client().post(
+                    f"{self._api_url}{path}",
+                    headers=self._headers(method="POST", pathname=path, body=body),
+                    content=body,
+                    timeout=max(deadline - time.monotonic(), 0.001),
+                )
+                return _response_body(response)
+            except _CoreUnavailable as e:
+                failure = e
+            except OpenBoxError:
+                raise
+            except Exception as e:
+                failure = _CoreUnavailable(f"Governance API unreachable: {e}", retry=True)
+            await asyncio.sleep(_retry_pause(failure, backoff, deadline))
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Blocking :meth:`_apost`."""
         body = _json_body(payload)
-        try:
-            response = self._get_sync_client().post(
-                f"{self._api_url}{path}",
-                headers=self._headers(method="POST", pathname=path, body=body),
-                content=body,
-            )
-        except Exception as e:
-            raise _CoreUnavailable(f"Governance API unreachable: {e}") from e
-        return _response_body(response)
+        deadline = time.monotonic() + self._timeout
+        for backoff in (*_RETRY_BACKOFF_SECONDS, None):
+            try:
+                response = self._get_sync_client().post(
+                    f"{self._api_url}{path}",
+                    headers=self._headers(method="POST", pathname=path, body=body),
+                    content=body,
+                    timeout=max(deadline - time.monotonic(), 0.001),
+                )
+                return _response_body(response)
+            except _CoreUnavailable as e:
+                failure = e
+            except OpenBoxError:
+                raise
+            except Exception as e:
+                failure = _CoreUnavailable(f"Governance API unreachable: {e}", retry=True)
+            time.sleep(_retry_pause(failure, backoff, deadline))
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _forget_failed_event(self, event: LangChainGovernanceEvent, event_type: str) -> None:
         """A caller retrying a rejected event must authenticate again, never dedup to ALLOW."""
