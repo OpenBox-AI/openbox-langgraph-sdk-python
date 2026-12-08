@@ -174,6 +174,15 @@ implicit ALLOW or pending approval results. `validate=False` skips the startup
 network check only: the key is still validated locally, and runtime requests
 still authenticate.
 
+A deliberate refusal from Core (HTTP 401/402/403, or a body with `refusal: true`,
+such as `EVALUATION_CAP_REACHED`) always blocks, whatever `on_api_error` says, and
+is never retried. On a standalone `GovernanceClient` it raises
+`GovernanceBlockedError` with `refusal_reason`, `status_code` and `upgrade_url`.
+Outages (5xx, timeouts, network errors) are retried with backoff inside the
+client's timeout, then follow `on_api_error`; other 4xx are not retried. Every
+fail-open is logged at ERROR: "OpenBox governance unavailable — action allowed
+without policy evaluation (fail_open)".
+
 The base SDK preserves rolling-upgrade compatibility: bootstrap HTTP 404, or
 HTTP 409 with `workload_identity_unavailable`, retains the configured legacy route.
 Other bootstrap failures do not downgrade. Existing DID signing remains available

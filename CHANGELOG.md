@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Enforce the user-prompt `SignalReceived` and `WorkflowStarted` verdicts before
+  the graph runs. BLOCK/HALT stop the turn; REQUIRE_APPROVAL waits with no node,
+  tool, file or LLM call, and an approval resumes the same turn once. Rejection,
+  expiry and a failed wait stop it. A pre-screen stop now raises even when
+  `send_chain_end_event` is off, and its closing event can no longer replace it.
+- Give hooks inside a tool the same `activity_input` list as the tool's
+  ActivityStarted (`[args]` plus the `__openbox` sentinel), on the callback,
+  ToolNode-binding and trace-fallback paths, so an `activity_input[0]` rule
+  no longer blocks a permitted tool through its own file/HTTP/DB hooks.
+- Block on Core refusals (401/402/403 or `refusal: true`) regardless of
+  `on_api_error`, without retrying; retry outages inside the timeout; log every
+  fail-open at ERROR.
+
 ## 1.2.0
 
 - Resume approved tools and operation hooks in place, preserving their activity IDs
