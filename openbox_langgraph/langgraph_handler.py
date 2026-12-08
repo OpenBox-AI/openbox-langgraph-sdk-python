@@ -51,7 +51,11 @@ from openbox_langgraph.errors import (
     _raise_core_error,
 )
 from openbox_langgraph.hitl import HITLPollParams, poll_until_decision
-from openbox_langgraph.tool_activity_binding import bind_tools_activity_scope, turn_metadata
+from openbox_langgraph.tool_activity_binding import (
+    bind_tools_activity_scope,
+    canonical_tool_input,
+    turn_metadata,
+)
 from openbox_langgraph.types import (
     GovernanceVerdictResponse,
     LangChainGovernanceEvent,
@@ -1540,6 +1544,13 @@ class OpenBoxLangGraphHandler:
                 buf.subagent_name = subagent_name
 
             tool_type = self._resolve_tool_type(name, subagent_name)
+            # One construction for the start event AND the trace-registered hook
+            # context, so a rule on activity_input[0] sees the same shape on both.
+            tool_activity_input = canonical_tool_input(
+                _unwrap_tool_input(data.get("input")),
+                tool_type=tool_type,
+                subagent_name=subagent_name,
+            )
 
             # Create OTel span to propagate trace context across asyncio.Task boundaries.
             # Tool execution happens in a spawned Task with a new OTel context — this span
@@ -1569,7 +1580,7 @@ class OpenBoxLangGraphHandler:
                             run_id=run_id,
                             activity_id=event_run_id,
                             activity_type=name,
-                            activity_input=safe_serialize(data.get("input")),
+                            activity_input=tool_activity_input,
                             langgraph_node=langgraph_node,
                             langgraph_step=langgraph_step,
                             tool_type=tool_type,
@@ -1581,7 +1592,6 @@ class OpenBoxLangGraphHandler:
                 if buf is not None:
                     buf.otel_span = tool_span
                     buf.otel_token = token
-            tool_input = _unwrap_tool_input(data.get("input"))
             # NOTE: No internal span here. In the Temporal SDK, @traced spans
             # fire DURING activity execution — after ActivityStarted is stored
             # in Core.  Firing here would race with the ToolStarted event below
@@ -1598,9 +1608,7 @@ class OpenBoxLangGraphHandler:
                 session_id=self._config.session_id,
                 activity_id=event_run_id,
                 activity_type=name,
-                activity_input=self._enrich_activity_input(
-                    [safe_serialize(tool_input)], tool_type, subagent_name
-                ),
+                activity_input=tool_activity_input,
                 tool_name=name,
                 tool_type=tool_type,
                 tool_input=safe_serialize(data.get("input")),
@@ -1628,29 +1636,10 @@ class OpenBoxLangGraphHandler:
                 if buf.otel_token is not None:
                     otel_context.detach(buf.otel_token)
                 buf.otel_span.end()
-                # Update the same trace-id binding to the COMPLETED activity
-                # identity for the brief window a completion hook could still
-                # resolve it, then unregister — the trace's underlying OTel
-                # span is now ended, so nothing else will ever look it up again.
+                # The span is ended, so nothing resolves this trace any more.
+                # Drop the binding; never re-register it with the tool OUTPUT
+                # as activity_input, which would contradict the start shape.
                 if trace_id and should_dual_write(self._core_runtime):
-                    register_activity(
-                        self._core_runtime,
-                        trace_id,
-                        build_activity_context(
-                            config=self._config,
-                            workflow_id=workflow_id,
-                            run_id=run_id,
-                            activity_id=completed_activity_id,
-                            activity_type=name,
-                            activity_input=data.get("output"),
-                            langgraph_node=langgraph_node,
-                            langgraph_step=langgraph_step,
-                            tool_type=tool_type,
-                            tool_name=name,
-                            subagent_name=subagent_name,
-                            parent_ids=event.parent_ids,
-                        ),
-                    )
                     unregister_activity(self._core_runtime, trace_id)
 
             buffer.remove(event_run_id)

@@ -48,6 +48,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from openbox_core.context import activity_scope
+from openbox_langchain.core_callback_tool_start import build_tool_started_input
 
 from openbox_langgraph.activity_context_binding import build_activity_context
 from openbox_langgraph.config import GovernanceConfig
@@ -59,7 +60,12 @@ if TYPE_CHECKING:
     from openbox_core.runtime import OpenBoxRuntime
     from openbox_langchain import ActivityBridge
 
-__all__ = ["TURN_METADATA_KEY", "bind_tools_activity_scope", "turn_metadata"]
+__all__ = [
+    "TURN_METADATA_KEY",
+    "bind_tools_activity_scope",
+    "canonical_tool_input",
+    "turn_metadata",
+]
 
 _logger = logging.getLogger(__name__)
 
@@ -70,6 +76,24 @@ TURN_METADATA_KEY = "__openbox_activity"
 # Marks a ToolNode instance whose wrappers this binder has already composed —
 # idempotent so building a second handler over the same graph never re-wraps.
 _BIND_MARK = "_openbox_activity_bound"
+
+
+def canonical_tool_input(
+    args: Any, *, tool_type: str | None, subagent_name: str | None = None
+) -> list[Any]:
+    """The ``activity_input`` of one tool activity, for every event it emits.
+
+    Delegates to the LangChain core callback's own ``build_tool_started_input``
+    — the construction behind the tool's ``ActivityStarted`` — so the bound
+    hook context and the trace fallback carry the identical list
+    (``[args]`` plus the optional ``__openbox`` sentinel; ``[{}]`` for a
+    no-argument call). A rule on ``activity_input[0].<arg>`` then matches the
+    start event and every hook nested inside the tool alike.
+    """
+    activity_input: list[Any] = build_tool_started_input(
+        safe_serialize(args), tool_type=tool_type, subagent_name=subagent_name
+    )
+    return activity_input
 
 
 def turn_metadata(workflow_id: str, run_id: str) -> dict[str, dict[str, str]]:
@@ -230,7 +254,7 @@ def _prepare_binding(
         run_id=turn.get("run_id", ""),
         activity_id=activity_id,
         activity_type=name,
-        activity_input=safe_serialize(args) if args else None,
+        activity_input=canonical_tool_input(args, tool_type=tool_type),
         tool_type=tool_type,
         tool_name=name,
         tool_call_id=tool_call.get("id"),
