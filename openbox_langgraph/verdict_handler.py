@@ -63,8 +63,11 @@ def is_hitl_applicable(context: VerdictContext) -> bool:
 
     HITL applies to start events (before execution) and tool/LLM end events,
     because Behavior Rules on ActivityCompleted can return REQUIRE_APPROVAL.
+    ``graph_root_start`` covers the turn's entry events (SignalReceived,
+    WorkflowStarted), which wait before the graph runs.
     """
     return context in (
+        "graph_root_start",
         "tool_start",
         "tool_end",
         "llm_start",

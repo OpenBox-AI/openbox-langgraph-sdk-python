@@ -64,6 +64,7 @@ from openbox_langgraph.types import (
     safe_serialize,
 )
 from openbox_langgraph.verdict_handler import (
+    VerdictContext,
     enforce_verdict,
     lang_graph_event_to_context,
 )
@@ -406,7 +407,14 @@ class OpenBoxLangGraphHandler:
         run_id: str,
         graph_input: dict[str, Any] | None = None,
     ) -> tuple[bool, GovernanceVerdictResponse | None]:
-        """Send WorkflowStarted + LLMStarted governance events before the stream starts.
+        """Send and enforce the turn's entry events before the graph runs.
+
+        Order: SignalReceived (the user prompt), WorkflowStarted, then the
+        LLMStarted pre-screen. Each verdict is enforced as soon as it arrives,
+        before the next event is sent and before any node, tool, file or LLM
+        call runs: BLOCK/HALT/failed guardrails raise, REQUIRE_APPROVAL waits
+        here. An approval resumes this same turn; nothing is re-sent, so there
+        is no second approval request. A rejection, expiry or failed wait raises.
 
         Returns (workflow_started_sent, pre_screen_response):
         - workflow_started_sent: True if WorkflowStarted was sent (suppress duplicate
@@ -417,149 +425,164 @@ class OpenBoxLangGraphHandler:
 
         Unlike the callback handler (which LangGraph's runner silently swallows),
         exceptions raised here propagate directly to the ainvoke/astream_governed
-        caller — so GuardrailsValidationError, GovernanceHaltError, GovernanceBlockedError
-        all reach the user's except block and halt the session correctly.
+        caller. When the turn stops after WorkflowStarted went out, a best-effort
+        WorkflowCompleted(failed) closes it first.
         """
-        # ── 0. SignalReceived — fire before WorkflowStarted so the dashboard shows
-        # the user prompt as the trigger that initiated the session.
-        # Extract the last human message from the input as the signal payload.
-        _sig_messages = input.get("messages") or []
-        _user_prompt: str | None = None
-        for _msg in reversed(_sig_messages):
-            if isinstance(_msg, dict):
-                if _msg.get("role") in ("user", "human"):
-                    _user_prompt = _msg.get("content") or None
+        workflow_started_sent = False
+        try:
+            # ── 0. SignalReceived — fire before WorkflowStarted so the dashboard
+            # shows the user prompt as the trigger that initiated the session.
+            # Core creates the session from it when it comes first.
+            _sig_messages = input.get("messages") or []
+            _user_prompt: str | None = None
+            for _msg in reversed(_sig_messages):
+                if isinstance(_msg, dict):
+                    if _msg.get("role") in ("user", "human"):
+                        _user_prompt = _msg.get("content") or None
+                        break
+                elif hasattr(_msg, "type") and _msg.type in ("human", "generic"):
+                    _c = _msg.content
+                    _user_prompt = _c if isinstance(_c, str) else None
                     break
-            elif hasattr(_msg, "type") and _msg.type in ("human", "generic"):
-                _c = _msg.content
-                _user_prompt = _c if isinstance(_c, str) else None
-                break
-        if _user_prompt:
-            sig_event = LangChainGovernanceEvent(
+            if _user_prompt:
+                sig_event = LangChainGovernanceEvent(
+                    source="workflow-telemetry",
+                    event_type="SignalReceived",
+                    workflow_id=workflow_id,
+                    run_id=run_id,
+                    workflow_type=self._config.agent_name or "LangGraphRun",
+                    task_queue=self._config.task_queue,
+                    timestamp=rfc3339_now(),
+                    session_id=self._config.session_id,
+                    activity_id=f"{run_id}-sig",
+                    activity_type="user_prompt",
+                    signal_name="user_prompt",
+                    signal_args=[_user_prompt],
+                )
+                await self._enforce_entry_verdict(
+                    await self._client.evaluate_event(sig_event), sig_event, "graph_root_start"
+                )
+
+            # ── 1. WorkflowStarted — must precede any ActivityStarted so the
+            # dashboard has a session to attach the guardrail event to. Gated on
+            # send_chain_start_event only, NOT on send_llm_start_event.
+            if self._config.send_chain_start_event:
+                wf_start = LangChainGovernanceEvent(
+                    source="workflow-telemetry",
+                    event_type="WorkflowStarted",
+                    workflow_id=workflow_id,
+                    run_id=run_id,
+                    workflow_type=self._config.agent_name or "LangGraphRun",
+                    task_queue=self._config.task_queue,
+                    timestamp=rfc3339_now(),
+                    session_id=self._config.session_id,
+                    activity_id=f"{run_id}-wf",
+                    activity_type=self._config.agent_name or "LangGraphRun",
+                    activity_input=[safe_serialize(input)],
+                )
+                wf_response = await self._client.evaluate_event(wf_start)
+                workflow_started_sent = True
+                await self._enforce_entry_verdict(wf_response, wf_start, "graph_root_start")
+
+            # ── 2. LLMStarted pre-screen — enforce guardrails on the user prompt
+            if not self._config.send_llm_start_event:
+                return workflow_started_sent, None
+
+            messages = input.get("messages") or []
+            prompt_parts: list[str] = []
+            for msg in messages:
+                if isinstance(msg, dict):
+                    role = msg.get("role", "")
+                    content = msg.get("content", "")
+                    if role in ("user", "human") and isinstance(content, str):
+                        prompt_parts.append(content)
+                elif hasattr(msg, "type") and msg.type in ("human", "generic"):
+                    c = msg.content
+                    if isinstance(c, str):
+                        prompt_parts.append(c)
+            if not prompt_parts:
+                return workflow_started_sent, None
+            prompt_text = "\n".join(prompt_parts)
+
+            gov = LangChainGovernanceEvent(
                 source="workflow-telemetry",
-                event_type="SignalReceived",
+                event_type="LLMStarted",
                 workflow_id=workflow_id,
                 run_id=run_id,
                 workflow_type=self._config.agent_name or "LangGraphRun",
                 task_queue=self._config.task_queue,
                 timestamp=rfc3339_now(),
                 session_id=self._config.session_id,
-                activity_id=f"{run_id}-sig",
-                activity_type="user_prompt",
-                signal_name="user_prompt",
-                signal_args=[_user_prompt],
+                activity_id=f"{run_id}-pre",
+                activity_type="llm_call",
+                activity_input=[{"prompt": prompt_text}],
+                prompt=prompt_text,
             )
-            await self._client.evaluate_event(sig_event)
+            response = await self._client.evaluate_event(gov)
+            await self._enforce_entry_verdict(response, gov, "llm_start")
+        except Exception as exc:
+            if workflow_started_sent and self._config.send_chain_end_event:
+                await self._close_stopped_turn(workflow_id, run_id, exc)
+            raise
 
-        # ── 1. WorkflowStarted — must precede any ActivityStarted so the dashboard
-        # creates a session to attach the guardrail event to (mirrors both SDKs).
-        # Gated on send_chain_start_event only, NOT on send_llm_start_event.
-        if self._config.send_chain_start_event:
-            wf_start = LangChainGovernanceEvent(
-                source="workflow-telemetry",
-                event_type="WorkflowStarted",
-                workflow_id=workflow_id,
-                run_id=run_id,
-                workflow_type=self._config.agent_name or "LangGraphRun",
-                task_queue=self._config.task_queue,
-                timestamp=rfc3339_now(),
-                session_id=self._config.session_id,
-                activity_id=f"{run_id}-wf",
-                activity_type=self._config.agent_name or "LangGraphRun",
-                activity_input=[safe_serialize(input)],
+        return workflow_started_sent, response
+
+    async def _enforce_entry_verdict(
+        self,
+        response: GovernanceVerdictResponse | None,
+        event: LangChainGovernanceEvent,
+        context: VerdictContext,
+    ) -> None:
+        """Raise on a stop verdict; wait in place on REQUIRE_APPROVAL.
+
+        Uses the same approval wait as every other pre-graph approval. A
+        rejection, expiry or timeout becomes ``GovernanceHaltError`` (cause
+        chained); a failed wait (e.g. rejected credentials) propagates as is.
+        """
+        if response is None:
+            return
+        if not enforce_verdict(response, context).requires_hitl:
+            return
+        try:
+            await poll_until_decision(
+                self._client,
+                HITLPollParams(
+                    workflow_id=event.workflow_id,
+                    run_id=event.run_id,
+                    activity_id=event.activity_id or "",
+                    activity_type=event.activity_type or event.event_type,
+                ),
+                self._config.hitl,
             )
-            await self._client.evaluate_event(wf_start)
-            workflow_started_sent = True
-        else:
-            workflow_started_sent = False
+        except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
+            raise GovernanceHaltError(str(e)) from e
 
-        # ── 2. LLMStarted pre-screen — enforce guardrails on the user prompt
-        if not self._config.send_llm_start_event:
-            return workflow_started_sent, None
+    async def _close_stopped_turn(self, workflow_id: str, run_id: str, error: Exception) -> None:
+        """Best-effort WorkflowCompleted(failed) for a turn stopped before its graph ran.
 
-        messages = input.get("messages") or []
-        prompt_parts: list[str] = []
-        for msg in messages:
-            if isinstance(msg, dict):
-                role = msg.get("role", "")
-                content = msg.get("content", "")
-                if role in ("user", "human") and isinstance(content, str):
-                    prompt_parts.append(content)
-            elif hasattr(msg, "type") and msg.type in ("human", "generic"):
-                c = msg.content
-                if isinstance(c, str):
-                    prompt_parts.append(c)
-        if not prompt_parts:
-            return workflow_started_sent, None
-        prompt_text = "\n".join(prompt_parts)
-
-        gov = LangChainGovernanceEvent(
+        Core may already have closed the session (a HALT does) and reject this
+        event; that must never replace the stop the caller is owed.
+        """
+        wf_end = LangChainGovernanceEvent(
             source="workflow-telemetry",
-            event_type="LLMStarted",
+            event_type="WorkflowCompleted",
             workflow_id=workflow_id,
             run_id=run_id,
             workflow_type=self._config.agent_name or "LangGraphRun",
             task_queue=self._config.task_queue,
             timestamp=rfc3339_now(),
             session_id=self._config.session_id,
-            activity_id=f"{run_id}-pre",
-            activity_type="llm_call",
-            activity_input=[{"prompt": prompt_text}],
-            prompt=prompt_text,
+            activity_id=f"{run_id}-wf",
+            activity_type=self._config.agent_name or "LangGraphRun",
+            status="failed",
+            error=str(error),  # type: ignore[arg-type]
         )
-
-        response = await self._client.evaluate_event(gov)
-        if response is None:
-            return workflow_started_sent, None
-
-        # Enforce — exceptions propagate directly to the caller here.
-        # If blocked/halted, close the WorkflowStarted session first so the
-        # dashboard doesn't show an orphaned open session.
-        enforcement_error: Exception | None = None
         try:
-            result = enforce_verdict(response, "llm_start")
-        except Exception as exc:
-            enforcement_error = exc
-            result = None  # type: ignore[assignment]
-
-        if (
-            enforcement_error is not None
-            and workflow_started_sent
-            and self._config.send_chain_end_event
-        ):
-            wf_end = LangChainGovernanceEvent(
-                source="workflow-telemetry",
-                event_type="WorkflowCompleted",
-                workflow_id=workflow_id,
-                run_id=run_id,
-                workflow_type=self._config.agent_name or "LangGraphRun",
-                task_queue=self._config.task_queue,
-                timestamp=rfc3339_now(),
-                session_id=self._config.session_id,
-                activity_id=f"{run_id}-wf",
-                activity_type=self._config.agent_name or "LangGraphRun",
-                status="failed",
-                error=str(enforcement_error),
-            )
             await self._client.evaluate_event(wf_end)
-            raise enforcement_error
-
-        if result and result.requires_hitl:
-            try:
-                await poll_until_decision(
-                    self._client,
-                    HITLPollParams(
-                        workflow_id=workflow_id,
-                        run_id=run_id,
-                        activity_id=f"{run_id}-pre",
-                        activity_type="llm_call",
-                    ),
-                    self._config.hitl,
-                )
-            except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
-                raise GovernanceHaltError(str(e)) from e
-
-        return workflow_started_sent, response
+        except Exception:
+            _logger.warning(
+                "[OpenBox] could not close stopped turn %s", workflow_id, exc_info=True
+            )
 
     def _cleanup_turn(self, workflow_id: str) -> None:
         """Drop this turn's core-runtime dual-write bindings + abort marks.
