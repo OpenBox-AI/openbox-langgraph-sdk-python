@@ -19,6 +19,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from langgraph.types import Command
 from openbox_core.errors import OpenBoxError as _CoreOpenBoxError
 from openbox_langchain import (
     ActivityBridge,
@@ -37,7 +38,7 @@ from openbox_langgraph.activity_context_binding import (
     should_dual_write,
     unregister_activity,
 )
-from openbox_langgraph.client import GovernanceClient
+from openbox_langgraph.client import GovernanceClient, telemetry_only
 from openbox_langgraph.config import get_global_config, merge_config
 from openbox_langgraph.core_adapter import LangGraphFrameworkAdapter
 from openbox_langgraph.core_runtime import create_core_runtime, get_trace_registry
@@ -402,7 +403,7 @@ class OpenBoxLangGraphHandler:
 
     async def _pre_screen_input(
         self,
-        input: dict[str, Any],
+        input: Any,
         workflow_id: str,
         run_id: str,
         graph_input: dict[str, Any] | None = None,
@@ -429,22 +430,22 @@ class OpenBoxLangGraphHandler:
         WorkflowCompleted(failed) closes it first.
         """
         workflow_started_sent = False
+        human_texts = _human_message_texts(input)
         try:
             # ── 0. SignalReceived — fire before WorkflowStarted so the dashboard
             # shows the user prompt as the trigger that initiated the session.
-            # Core creates the session from it when it comes first.
-            _sig_messages = input.get("messages") or []
-            _user_prompt: str | None = None
-            for _msg in reversed(_sig_messages):
-                if isinstance(_msg, dict):
-                    if _msg.get("role") in ("user", "human"):
-                        _user_prompt = _msg.get("content") or None
-                        break
-                elif hasattr(_msg, "type") and _msg.type in ("human", "generic"):
-                    _c = _msg.content
-                    _user_prompt = _c if isinstance(_c, str) else None
-                    break
-            if _user_prompt:
+            # Core creates the session from it when it comes first. Without a
+            # human text prompt (custom state, a resume Command, image-only
+            # content) the best available input stands in, so a SignalReceived
+            # rule still applies.
+            signal_input = (human_texts[-1] if human_texts else "") or _entry_signal_input(input)
+            if signal_input in (None, "", {}, []):
+                _logger.warning(
+                    "[OpenBox] entry governance skipped for %s: the turn has no input "
+                    "to send as SignalReceived",
+                    workflow_id,
+                )
+            else:
                 sig_event = LangChainGovernanceEvent(
                     source="workflow-telemetry",
                     event_type="SignalReceived",
@@ -457,7 +458,7 @@ class OpenBoxLangGraphHandler:
                     activity_id=f"{run_id}-sig",
                     activity_type="user_prompt",
                     signal_name="user_prompt",
-                    signal_args=[_user_prompt],
+                    signal_args=[signal_input],
                 )
                 await self._enforce_entry_verdict(
                     await self._client.evaluate_event(sig_event), sig_event, "graph_root_start"
@@ -488,18 +489,7 @@ class OpenBoxLangGraphHandler:
             if not self._config.send_llm_start_event:
                 return workflow_started_sent, None
 
-            messages = input.get("messages") or []
-            prompt_parts: list[str] = []
-            for msg in messages:
-                if isinstance(msg, dict):
-                    role = msg.get("role", "")
-                    content = msg.get("content", "")
-                    if role in ("user", "human") and isinstance(content, str):
-                        prompt_parts.append(content)
-                elif hasattr(msg, "type") and msg.type in ("human", "generic"):
-                    c = msg.content
-                    if isinstance(c, str):
-                        prompt_parts.append(c)
+            prompt_parts = [text for text in human_texts if text]
             if not prompt_parts:
                 return workflow_started_sent, None
             prompt_text = "\n".join(prompt_parts)
@@ -575,10 +565,13 @@ class OpenBoxLangGraphHandler:
             activity_id=f"{run_id}-wf",
             activity_type=self._config.agent_name or "LangGraphRun",
             status="failed",
-            error=str(error),  # type: ignore[arg-type]
+            # Core decodes ErrorInfo here; a bare string is rejected (HTTP 400).
+            error={"type": type(error).__name__, "message": str(error)},
         )
         try:
-            await self._client.evaluate_event(wf_end)
+            # The turn already stopped: a failed close lets no action run.
+            with telemetry_only():
+                await self._client.evaluate_event(wf_end)
         except Exception:
             _logger.warning(
                 "[OpenBox] could not close stopped turn %s", workflow_id, exc_info=True
@@ -1935,6 +1928,49 @@ def create_openbox_graph_handler(
 # ═══════════════════════════════════════════════════════════════════
 # Private helpers
 # ═══════════════════════════════════════════════════════════════════
+
+def _message_content_text(content: Any) -> str:
+    """Text of message content, read as ``BaseMessage.text`` reads it: a string,
+    or the joined text blocks of multimodal (list) content."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        block if isinstance(block, str) else block["text"]
+        for block in content
+        if isinstance(block, str)
+        or (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    )
+
+
+def _human_message_texts(input: Any) -> list[str]:
+    """Text of each human message in the turn input, oldest first ("" when a
+    message has no text). Empty for custom state, a ``Command`` or ``None``."""
+    messages = input.get("messages") if isinstance(input, dict) else None
+    if not isinstance(messages, (list, tuple)):
+        return []
+    texts: list[str] = []
+    for msg in messages:
+        if isinstance(msg, dict):
+            if msg.get("role") in ("user", "human"):
+                texts.append(_message_content_text(msg.get("content")))
+        elif getattr(msg, "type", None) in ("human", "generic"):
+            texts.append(_message_content_text(getattr(msg, "content", None)))
+    return texts
+
+
+def _entry_signal_input(input: Any) -> Any:
+    """What the turn's SignalReceived carries when there is no human text prompt:
+    a resume's answer, else the serialized input."""
+    if isinstance(input, Command):
+        return safe_serialize(input.resume if input.resume is not None else input.update)
+    return safe_serialize(input)
+
 
 def _extract_thread_id(config: dict[str, Any] | None) -> str:
     """Extract thread_id from a LangGraph RunnableConfig dict."""

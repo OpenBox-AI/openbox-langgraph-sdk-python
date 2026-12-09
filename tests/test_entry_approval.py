@@ -285,3 +285,95 @@ async def test_action_block_after_approved_entry_is_recovered_by_the_graph(gover
 
     assert effects == ["llm", "llm"]
     assert not note.exists()
+
+
+@pytest.mark.parametrize(
+    "inputs,signal_args",
+    [
+        (
+            {"messages": [HumanMessage(content=[{"type": "text", "text": "write a note"}])]},
+            ["write a note"],
+        ),
+        (
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "write a note"}]}]},
+            ["write a note"],
+        ),
+        (
+            {"messages": [], "question": "write a note"},
+            [{"messages": [], "question": "write a note"}],
+        ),
+    ],
+    ids=["multimodal-message", "multimodal-dict", "no-human-message"],
+)
+async def test_signal_approval_holds_every_prompt_shape(governed, inputs, signal_args):
+    """A SignalReceived rule applies whatever shape the prompt has: content
+    blocks are read as text, and with no human message the input itself is sent."""
+    handler, core, effects, note = governed(_approval_on("SignalReceived"))
+    task = asyncio.create_task(
+        handler.ainvoke(inputs, config={"configurable": {"thread_id": "entry-approval"}})
+    )
+    try:
+        await _pending(core, task)
+        assert effects == []
+        assert not note.exists()
+        assert core.types() == ["SignalReceived"]
+        assert core.sent[0]["signal_args"] == signal_args
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_multimodal_prompt_reaches_the_pre_screen(governed):
+    handler, core, _, _ = governed({})
+    await asyncio.wait_for(
+        handler.ainvoke(
+            {"messages": [HumanMessage(content=[{"type": "text", "text": "write a note"}])]},
+            config={"configurable": {"thread_id": "entry-approval"}},
+        ),
+        2,
+    )
+    pre_screen = next(p for p in core.sent if str(p.get("activity_id", "")).endswith("-pre"))
+    assert pre_screen["activity_input"] == [{"prompt": "write a note"}]
+
+
+async def test_resume_command_is_governed_not_crashed(monkeypatch):
+    """``Command(resume=...)`` after an interrupt: the resume runs, and its
+    SignalReceived carries the human's answer."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command, interrupt
+
+    core = Core({})
+
+    async def aevaluate(client, payload):
+        return core.evaluate(payload)
+
+    monkeypatch.setattr(EvaluationClient, "evaluate", lambda c, p: core.evaluate(p))
+    monkeypatch.setattr(EvaluationClient, "aevaluate", aevaluate)
+    monkeypatch.setattr(httpx.Client, "send", _no_network)
+    monkeypatch.setattr(httpx.AsyncClient, "send", _no_network)
+    initialize("https://core.example.test", "obx_test_entry_approval", validate=False)
+    answers: list[str] = []
+
+    def ask(state):
+        answers.append(interrupt("Approve the note?"))
+        return {"messages": [AIMessage(content="noted")]}
+
+    graph = StateGraph(State)
+    graph.add_node("ask", ask)
+    graph.add_edge(START, "ask")
+    graph.add_edge("ask", END)
+    handler = OpenBoxLangGraphHandler(graph=graph.compile(checkpointer=InMemorySaver()))
+    config = {"configurable": {"thread_id": "resume"}}
+    try:
+        await handler.ainvoke({"messages": [HumanMessage(content="write a note")]}, config=config)
+        await handler.ainvoke(Command(resume="yes"), config=config)
+    finally:
+        await handler._core_runtime.aclose()
+
+    assert answers == ["yes"]
+    signals = [p["signal_args"] for p in core.sent if p["event_type"] == "SignalReceived"]
+    assert signals == [["write a note"], ["yes"]]
+
+
+def _no_network(*args, **kwargs):
+    raise AssertionError("Unexpected network request")
