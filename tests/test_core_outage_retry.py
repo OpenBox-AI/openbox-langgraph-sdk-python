@@ -1,8 +1,12 @@
 """Core outages are retried inside the timeout budget, then follow ``on_api_error``.
 
-Outage = 5xx, timeout or network error. Other 4xx without ``refusal: true`` are
-request errors: not retried, straight to ``on_api_error``. Every fail-open is
-logged at ERROR so an unevaluated action is never silent.
+Outage = 5xx, timeout or connection error. Other 4xx without ``refusal: true``
+are request errors: not retried, straight to ``on_api_error``. Every fail-open
+is logged at ERROR, with Core's status and message, on this client's own
+transport and on the default (base SDK) path alike. Both transports retry
+through the base SDK's helper, so they share its attempt budget, and every
+attempt of one evaluation carries the same ``Idempotency-Key``. A non-httpx
+error is not an outage: it fails closed without a retry.
 """
 
 from __future__ import annotations
@@ -13,15 +17,22 @@ import json
 import logging
 import threading
 import time
+from typing import Annotated, Any, TypedDict
 
 import httpx
 import pytest
-from openbox_core.contracts.results import EvaluationResult
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.tools import tool
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+from openbox_core.client import _EVALUATE_MAX_ATTEMPTS as ATTEMPTS
 
-import openbox_langgraph.client as client_module
-from openbox_langgraph.client import GovernanceClient, _collapse_client_synthesized_fallback
+from openbox_langgraph.client import GovernanceClient
+from openbox_langgraph.config import initialize
 from openbox_langgraph.errors import OpenBoxNetworkError
 from openbox_langgraph.identity import OPENBOX_AGENT_NONCE_HEADER
+from openbox_langgraph.langgraph_handler import OpenBoxLangGraphHandler
 from openbox_langgraph.types import LangChainGovernanceEvent, Verdict
 
 FAIL_OPEN_LOG = "action allowed without policy evaluation (fail_open)"
@@ -81,7 +92,7 @@ async def test_timeout_is_retried_then_fails_open_with_an_error_log(caplog):
     await client.close()
 
     assert result is None
-    assert len(requests) == 1 + len(client_module._RETRY_BACKOFF_SECONDS)
+    assert len(requests) == ATTEMPTS
     assert _fail_open_logged(caplog)
 
 
@@ -111,11 +122,11 @@ async def test_persistent_outage_fails_closed_after_retries():
         client.evaluate_event_sync(_event("act-2"))
     await client.close()
 
-    assert len(requests) == 2 * (1 + len(client_module._RETRY_BACKOFF_SECONDS))
+    assert len(requests) == 2 * ATTEMPTS
 
 
 async def test_retries_stay_inside_the_timeout_budget(monkeypatch):
-    monkeypatch.setattr(client_module, "_RETRY_BACKOFF_SECONDS", (0.2, 0.4, 0.8))
+    monkeypatch.setattr("openbox_core.client._RETRY_BACKOFF_SECONDS", 0.2)
     client, requests = _client([httpx.ReadTimeout("slow core")], timeout=0.5)
 
     started = time.monotonic()
@@ -220,13 +231,111 @@ async def test_other_4xx_is_not_retried_and_follows_on_api_error(status, caplog)
     assert _fail_open_logged(caplog)
 
 
-def test_base_sdk_fail_open_is_logged_at_error(caplog):
-    """The default handler evaluates through the base SDK; its client-side
-    fallback ALLOW is collapsed here and must be logged the same way."""
-    with caplog.at_level(logging.ERROR, logger="openbox_langgraph.client"):
-        result = _collapse_client_synthesized_fallback(
-            EvaluationResult.fallback_allow("Governance API unreachable: timed out")
-        )
+async def test_retries_of_one_evaluation_share_one_idempotency_key():
+    client, requests = _client(
+        [httpx.Response(503), httpx.Response(200, json={"verdict": "allow"})]
+    )
 
-    assert result is None
-    assert _fail_open_logged(caplog)
+    await client.evaluate_event(_event())
+    client.evaluate_event_sync(_event("act-2"))
+    await client.close()
+
+    keys = [r.headers.get("idempotency-key") for r in requests]
+    assert len(keys) == 3
+    assert keys[0] and keys[0] == keys[1], "a retry must replay the same evaluation"
+    assert keys[2] and keys[2] != keys[0], "a new evaluation needs its own key"
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_a_non_httpx_send_error_fails_closed_without_retry(on_api_error, caplog):
+    client, requests = _client([RuntimeError("bug in a transport hook")], on_api_error)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError):
+        await client.evaluate_event(_event())
+    with pytest.raises(RuntimeError):
+        client.evaluate_event_sync(_event("act-2"))
+    await client.close()
+
+    assert len(requests) == 2, "not an outage: never retried"
+    assert not _fail_open_logged(caplog)
+
+
+async def test_fail_open_log_carries_cores_status_and_message(caplog):
+    body = {"code": 503, "message": "database unavailable"}
+    client, _ = _client([httpx.Response(503, json=body)])
+
+    with caplog.at_level(logging.ERROR, logger="openbox_langgraph.client"):
+        assert await client.evaluate_event(_event()) is None
+    await client.close()
+
+    assert any(
+        FAIL_OPEN_LOG in r.getMessage() and "HTTP 503: database unavailable" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+class State(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+
+
+def _tool_graph(effects: list[str]) -> Any:
+    @tool
+    def send_report(to: str) -> str:
+        """Send the report."""
+        effects.append("tool")
+        return "sent"
+
+    def agent(state):
+        effects.append("llm")
+        if any(m.type == "tool" for m in state["messages"]):
+            return {"messages": [AIMessage(content="done")]}
+        call = {"name": "send_report", "args": {"to": "cfo"}, "id": "c1"}
+        return {"messages": [AIMessage(content="", tool_calls=[call])]}
+
+    graph = StateGraph(State)
+    graph.add_node("agent", agent)
+    graph.add_node("tools", ToolNode([send_report]))
+    graph.add_edge(START, "agent")
+    graph.add_conditional_edges("agent", lambda s: "tools" if s["messages"][-1].tool_calls else END)
+    graph.add_edge("tools", "agent")
+    return graph.compile()
+
+
+async def test_every_default_path_fail_open_is_logged_at_error(monkeypatch, caplog):
+    """Default handler (base SDK transport) during an outage: the entry events,
+    the callback-owned LLM and tool events and the close all fail open, and
+    each of those evaluations is logged at ERROR exactly once — none of them
+    only as a WARNING, and none twice."""
+    evaluations: list[str] = []
+
+    def core(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/evaluate"):
+            evaluations.append(request.headers["idempotency-key"])
+            return httpx.Response(503, json={"code": 503, "message": "database unavailable"})
+        return httpx.Response(200, json={"verdict": "allow"})
+
+    async def asend(self, request, **kwargs):
+        return core(request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", asend)
+    monkeypatch.setattr(httpx.Client, "send", lambda self, request, **kwargs: core(request))
+    initialize("https://core.example.test", "obx_test_outage", validate=False)
+    effects: list[str] = []
+    governed = OpenBoxLangGraphHandler(graph=_tool_graph(effects))
+    try:
+        with caplog.at_level(logging.WARNING):
+            await governed.ainvoke(
+                {"messages": [HumanMessage(content="send the report")]},
+                config={"configurable": {"thread_id": "outage"}},
+            )
+    finally:
+        await governed._core_runtime.aclose()
+
+    assert effects == ["llm", "tool", "llm"]  # fail_open: the turn ran
+    distinct = list(dict.fromkeys(evaluations))
+    assert len(distinct) >= 6, distinct  # signal, start, pre-screen, LLM, tool, close
+    assert all(evaluations.count(key) == ATTEMPTS for key in distinct)
+    alarms = [r for r in caplog.records if FAIL_OPEN_LOG in r.getMessage()]
+    assert all(r.levelno == logging.ERROR for r in alarms)
+    assert len(alarms) == len(distinct)
+    assert all("HTTP 503: database unavailable" in r.getMessage() for r in alarms)

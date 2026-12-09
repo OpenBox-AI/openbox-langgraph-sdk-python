@@ -12,9 +12,10 @@ from typing import NoReturn
 from openbox_core.context import ContextStore
 from openbox_core.contracts.context import ActivityContext
 from openbox_core.contracts.results import EvaluationResult, Verdict
+from openbox_core.errors import GovernanceRefusedError as _CoreGovernanceRefusedError
 
 from openbox_langgraph.activity_approval import ActivityApprovalWaiter
-from openbox_langgraph.errors import GovernanceBlockedError, GovernanceHaltError
+from openbox_langgraph.errors import GovernanceBlockedError, GovernanceHaltError, _raise_core_error
 
 __all__ = ["LangGraphFrameworkAdapter"]
 
@@ -51,6 +52,7 @@ class LangGraphFrameworkAdapter:
         matching ``verdict_handler.enforce_verdict``'s existing HALT/BLOCK
         branches exactly.
         """
+        _raise_if_refusal(result)
         reason = result.reason or "Blocked by governance policy"
         if result.verdict is Verdict.HALT:
             raise GovernanceHaltError(
@@ -72,6 +74,7 @@ class LangGraphFrameworkAdapter:
         ctx = self._store.current_activity_context()
         if ctx is not None:
             self._store.mark_activity_aborted(ctx.workflow_id, ctx.activity_id)
+        _raise_if_refusal(result)
         identifier = _resolve_identifier(result, ctx)
         reason = result.reason or "Blocked by governance"
         raise GovernanceBlockedError(result.verdict.value, reason, identifier)
@@ -143,6 +146,14 @@ class LangGraphFrameworkAdapter:
             ctx = self._store.current_activity_context()
             if ctx is not None and ctx.workflow_id == workflow_id:
                 self._store.clear_activity_aborted(ctx.workflow_id, ctx.activity_id)
+
+
+def _raise_if_refusal(result: EvaluationResult) -> None:
+    """A Core refusal the base SDK routed here as a BLOCK keeps its refusal
+    error (status, code, upgrade link; a 401/403 stays an auth error too)."""
+    refusal = _CoreGovernanceRefusedError.from_result(result)
+    if refusal is not None:
+        _raise_core_error(refusal)
 
 
 def _resolve_identifier(result: EvaluationResult, ctx: ActivityContext | None) -> str:

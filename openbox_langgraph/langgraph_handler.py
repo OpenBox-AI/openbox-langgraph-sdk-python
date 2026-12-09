@@ -19,7 +19,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from openbox_core.errors import OpenBoxConfigError as _CoreOpenBoxConfigError
+from openbox_core.errors import OpenBoxError as _CoreOpenBoxError
 from openbox_langchain import (
     ActivityBridge,
     OpenBoxLangChainCoreAsyncCallbackHandler,
@@ -849,7 +849,7 @@ class OpenBoxLangGraphHandler:
                     output = stream_event.data.get("output")
                     if isinstance(output, dict):
                         final_output = output
-        except _CoreOpenBoxConfigError as exc:
+        except _CoreOpenBoxError as exc:
             _raise_core_error(exc)
         finally:
             # Pending activities wait in place; the graph is never replayed.
@@ -912,7 +912,7 @@ class OpenBoxLangGraphHandler:
                     pre_screen_claim=pre_screen_claim,
                 )
                 yield event
-        except _CoreOpenBoxConfigError as exc:
+        except _CoreOpenBoxError as exc:
             _raise_core_error(exc)
         finally:
             # Outermost `finally` on an async generator fires on normal
@@ -1002,7 +1002,7 @@ class OpenBoxLangGraphHandler:
                     workflow_started_sent=workflow_started_sent,
                 )
                 yield event
-        except _CoreOpenBoxConfigError as exc:
+        except _CoreOpenBoxError as exc:
             _raise_core_error(exc)
         finally:
             # See astream_governed's identical finally for why this covers

@@ -48,10 +48,9 @@ def _unconfigured_global_state(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _fast_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Outage retries keep their attempt count but not their wall-clock pauses."""
-    monkeypatch.setattr(
-        "openbox_langgraph.client._RETRY_BACKOFF_SECONDS", (0.001, 0.002, 0.004)
-    )
+    """Outage retries (the base SDK's helper, used by both transports) keep their
+    attempt count but not their wall-clock pauses."""
+    monkeypatch.setattr("openbox_core.client._RETRY_BACKOFF_SECONDS", 0.001)
 
 
 def _ensure_recording_tracer_provider() -> None:

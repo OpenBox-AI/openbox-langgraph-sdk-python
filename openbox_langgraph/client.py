@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import json
 import logging
 import os
-import time
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+import uuid
+from collections.abc import Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import httpx
-from openbox_core.client import check_expiration
-from openbox_core.contracts.results import EvaluationResult
+from openbox_core.client import (
+    FAIL_OPEN_LOG_MESSAGE,
+    IDEMPOTENCY_HEADER,
+    REQUEST_ID_HEADER,
+    asend_with_outage_retry,
+    check_expiration,
+    send_with_outage_retry,
+    status_detail,
+)
+from openbox_core.contracts.results import EvaluationResult, parse_wire_verdict
 from openbox_core.contracts.results import Verdict as _CoreVerdict
 from openbox_core.errors import ContractError as _CoreContractError
-from openbox_core.errors import OpenBoxConfigError as _CoreOpenBoxConfigError
+from openbox_core.errors import GovernanceAPIError as _CoreGovernanceAPIError
 from openbox_core.errors import OpenBoxError as _CoreOpenBoxError
+from openbox_core.errors import classify_refusal
 
 from openbox_langgraph.core_events import to_envelope
 from openbox_langgraph.errors import (
@@ -50,108 +61,115 @@ _SDK_IDENTIFIER = f"openbox-langgraph-python-v{_SDK_PACKAGE_VERSION}"
 
 _logger = logging.getLogger(__name__)
 
-# Pauses between attempts when Core is unavailable (5xx, timeout, network).
-# The first attempt always gets the full timeout; retries only use what it left.
-_RETRY_BACKOFF_SECONDS = (0.2, 0.4, 0.8)
-_REFUSAL_STATUSES = (401, 402, 403)
 _EVALUATE_PATH = "/api/v1/governance/evaluate"
 _APPROVAL_PATH = "/api/v1/governance/approval"
 
+# Set while sending an event no action waits on (closing a turn that already stopped).
+_TELEMETRY_ONLY: ContextVar[bool] = ContextVar("openbox_langgraph_telemetry_only", default=False)
+
+
+@contextlib.contextmanager
+def telemetry_only() -> Iterator[None]:
+    """Mark the sends inside as telemetry: if Core cannot take them, no action ran
+    ungoverned, so the "action allowed/blocked" alarm is logged as a WARNING."""
+    token = _TELEMETRY_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _TELEMETRY_ONLY.reset(token)
+
+
+class _TelemetryOnlyAlarmFilter(logging.Filter):
+    """Downgrades the governance-unavailable alarm (this SDK's and the base SDK's)
+    to WARNING inside :func:`telemetry_only`; leaves every other record alone."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if (
+            _TELEMETRY_ONLY.get()
+            and isinstance(record.msg, str)
+            and record.msg.startswith("OpenBox governance unavailable")
+        ):
+            record.msg = "OpenBox telemetry not delivered (no action depended on it): %s"
+            record.levelno, record.levelname = logging.WARNING, "WARNING"
+        return True
+
+
+_alarm_filter = _TelemetryOnlyAlarmFilter()
+_logger.addFilter(_alarm_filter)
+logging.getLogger("openbox_core.client").addFilter(_alarm_filter)
+
+
+def _wire_body(body: Any) -> dict[str, Any]:
+    """A 2xx evaluate body with its verdict read strictly, by the base SDK's
+    ``parse_wire_verdict``, and written back normalized.
+
+    Not a JSON object, or no verdict in Core's vocabulary: a contract
+    violation that blocks under every ``on_api_error``, logged at ERROR —
+    never the loose parser's ALLOW. The normalized verdict also keeps a padded
+    one (``" block "``) from reaching ``EvaluationResult.from_dict``, which
+    would read it as ALLOW.
+    """
+    verdict = parse_wire_verdict(body)
+    if verdict is None:
+        why = repr(body.get("verdict")) if isinstance(body, dict) else "not a JSON object"
+        _logger.error("OpenBox Core returned no valid verdict — action blocked: %s", why)
+        raise GovernanceBlockedError(f"OpenBox Core returned no valid verdict ({why})")
+    return {**body, "verdict": verdict.value}
+
+
+def _fail_closed(exc: Exception) -> NoReturn:
+    """Raise a base-SDK failure as this SDK's error. Anything that is not an
+    OpenBox error is no outage either: it blocks, unchanged, logged at ERROR."""
+    if not isinstance(exc, (_CoreOpenBoxError, OpenBoxError)):
+        _logger.error("OpenBox governance call failed — action blocked: %r", exc)
+    _raise_core_error(exc)
+
 
 class _CoreUnavailable(Exception):
-    """Core gave no usable answer; ``retry`` marks an outage worth another attempt."""
-
-    def __init__(self, message: str, *, retry: bool) -> None:
-        super().__init__(message)
-        self.retry = retry
+    """Core gave no usable answer: an outage that outlasted its retries, or a request
+    error. ``on_api_error`` decides what happens next."""
 
 
-def _refusal_error(status: int, body: Any) -> GovernanceBlockedError | None:
-    """Core's deliberate refusal to evaluate, or ``None`` for any other response.
+def _response_body(response: httpx.Response) -> Any:
+    """The decoded JSON of a 2xx response (``None`` if it is not JSON); raise
+    the refusal or the failure otherwise.
 
-    A refusal is HTTP 401/402/403, or any body with ``refusal: true``. It always
-    blocks: it is never retried and ``on_api_error`` never applies, because the
-    same request keeps getting the same answer until a key, plan or licence
-    changes. The body is read leniently; without one the status alone decides.
+    Refusals are classified by the base SDK (401/402/403, or ``refusal: true``)
+    so both transports agree on what blocks.
     """
-    fields = body if isinstance(body, dict) else {}
-    if status not in _REFUSAL_STATUSES and str(fields.get("refusal")).lower() not in ("true", "1"):
-        return None
-    code = fields.get("refusal_reason")
-    message = fields.get("message")
-    upgrade_url = fields.get("upgrade_url")
-    text = f"OpenBox Core refused the request (HTTP {status}{f', {code}' if code else ''})"
-    if message:
-        text += f": {message}"
-    if upgrade_url:
-        text += f" Upgrade: {upgrade_url}"
-    error = GovernanceBlockedError(text)
-    error.refusal_reason = str(code) if code else None
-    error.status_code = status
-    error.upgrade_url = str(upgrade_url) if upgrade_url else None
-    return error
-
-
-def _response_body(response: httpx.Response) -> dict[str, Any]:
-    """The JSON object of a 2xx response; raise the refusal or the failure otherwise."""
-    try:
-        body = response.json()
-    except Exception:
-        body = None
-    refusal = _refusal_error(response.status_code, body)
+    refusal = classify_refusal(response.status_code, response.content)
     if refusal is not None:
-        raise refusal
+        _raise_core_error(refusal)
     if not response.is_success:
-        raise _CoreUnavailable(
-            f"Governance API error: HTTP {response.status_code}",
-            retry=response.status_code >= 500,
-        )
-    if not isinstance(body, dict):
-        raise _CoreUnavailable("Governance API returned an unparseable body", retry=False)
-    return body
+        # 400/404/409/413/422: the same request fails the same way — not retried.
+        raise _CoreUnavailable(f"Governance API rejected the request: {status_detail(response)}")
+    try:
+        return response.json()
+    except Exception:
+        return None  # not JSON: each route decides what that means
 
 
-def _retry_pause(failure: _CoreUnavailable, backoff: float | None, deadline: float) -> float:
-    """Seconds to wait before retrying, or raise ``failure`` when no retry is left."""
-    if not failure.retry or backoff is None or time.monotonic() + backoff >= deadline:
-        raise failure
-    return backoff
+def _network_fallback_result(on_api_error: str, msg: str) -> None:
+    """Apply ``on_api_error`` to a failure of this client's own transport.
 
-
-def _network_fallback_result(on_api_error: str, msg: str) -> GovernanceVerdictResponse | None:
-    """Apply the `on_api_error` policy to a NETWORK/transport failure.
-
-    This is the ONLY place a `GovernanceClient` verdict call may return
-    `None` — it corresponds exactly to a client-synthesized fallback
-    (`EvaluationResult.fallback_allow`): `verdict=ALLOW`, `fallback_used=True`,
-    and an EMPTY `raw` dict (nothing was ever parsed from a real body).
-
-    A response BODY that happens to be `{"verdict": "block",
-    "fallback_used": true}` never reaches this function — it is parsed by
-    `_verdict_from_response_data` instead, whose `raw` is always the
-    non-empty parsed dict, so the None-collapse below can never fire for it
-    and the BLOCK is enforced normally.
-
-    `msg` is the caller's fully-formatted message (kept caller-side so the
-    two distinct failure messages — "Governance API error: HTTP {status}"
-    for a bad response, "Governance API unreachable: {e}" for a raised
-    exception — stay exactly as they were before this translation layer).
+    fail_closed raises ``OpenBoxNetworkError``; under fail_open the caller
+    proceeds unevaluated, and this says so at ERROR — a fail-open is never
+    silent. The base SDK logs its own fail-opens the same way.
     """
     if on_api_error == "fail_closed":
         raise OpenBoxNetworkError(msg)
-    result = EvaluationResult.fallback_allow(msg)
-    return _collapse_client_synthesized_fallback(result)
+    _logger.error(FAIL_OPEN_LOG_MESSAGE, msg)
 
 
-def _verdict_from_response_data(data: dict[str, Any]) -> GovernanceVerdictResponse:
-    """Parse a real HTTP response body into a `GovernanceVerdictResponse`.
+def _verdict_from_response_data(data: Any) -> GovernanceVerdictResponse:
+    """Parse a real 2xx body (see `_wire_body`) into a `GovernanceVerdictResponse`.
 
     Routed through the base SDK's `EvaluationResult.from_dict` so `raw` is
     always the full parsed body — the non-empty `raw` is exactly what keeps
     `_collapse_client_synthesized_fallback` from ever mistaking a real
     (even oddly-shaped) Core response for a client-side fallback.
     """
-    return GovernanceVerdictResponse.from_result(EvaluationResult.from_dict(data))
+    return GovernanceVerdictResponse.from_result(EvaluationResult.from_dict(_wire_body(data)))
 
 
 def _collapse_client_synthesized_fallback(
@@ -166,60 +184,49 @@ def _collapse_client_synthesized_fallback(
     alongside ALLOW but WITH a real (non-empty) body, is a real Core response
     and must be returned as a `GovernanceVerdictResponse` so callers enforce
     it — never silently collapsed to `None`/implicit-ALLOW.
+
+    The base SDK already logged the fallback at ERROR when it made it, and
+    already turned a malformed 2xx into a logged BLOCK. Its loose parser still
+    reads a padded verdict (``" block "``) as ALLOW, so the strict reading of
+    the body wins here.
     """
     if result.fallback_used and result.verdict is _CoreVerdict.ALLOW and not result.raw:
-        _logger.error(
-            "OpenBox governance unavailable — action allowed without policy evaluation "
-            "(fail_open): %s",
-            result.reason,
-        )
         return None
+    wire = parse_wire_verdict(result.raw) if result.raw else None
+    if wire is not None and wire is not result.verdict:
+        result = replace(result, verdict=wire)
     return GovernanceVerdictResponse.from_result(result)
 
 
 async def _gate_evaluate(
-    gate: GovernanceGate, event: LangChainGovernanceEvent, on_api_error: str
+    gate: GovernanceGate, event: LangChainGovernanceEvent
 ) -> GovernanceVerdictResponse | None:
     """Evaluate one lifecycle event through the base SDK's strict gate.
 
     The single translation seam between `gate.aevaluate`'s base-SDK contract
     (`EvaluationResult`, `openbox_core` exceptions) and this SDK's own
-    (`GovernanceVerdictResponse | None`, `openbox_langgraph.errors`) — every
-    gate-routed call site in `evaluate_event` goes through this function so
-    the translation is defined exactly once. Outcome policy (mirrors the legacy
-    httpx path so the wired transport is behaviourally interchangeable):
+    (`GovernanceVerdictResponse | None`, `openbox_langgraph.errors`):
 
-    - `EvaluationResult.fallback_allow()` (client-synthesized fail-open on a
-      NETWORK error): collapsed to `None` via the same discriminator used for
-      the legacy path, so the pre-screen-`None` -> callback re-evaluation ->
-      PII-redaction flow keeps firing regardless of which transport produced it.
+    - `EvaluationResult.fallback_allow()` (the base client's fail-open, already
+      logged at ERROR there) collapses to `None`, so the pre-screen-`None` ->
+      callback re-evaluation -> PII-redaction flow keeps firing.
     - `ContractError` (a malformed envelope — a bug in THIS SDK's own
-      event->envelope mapping, raised pre-network by the strict gate, never
-      from a Core response): ALWAYS a fail-open telemetry-drop (`None`),
-      independent of `on_api_error`. Enforcing fail_closed here would let an
-      SDK-side mapping defect block a user's graph for a reason their OWN policy
-      never produced — strictly worse than dropping one governance event.
-    - Base authentication, signing, and configuration errors always propagate
-      through this SDK's public errors, including under fail_open.
-    - `GovernanceAPIError` / `OpenBoxNetworkError` -> this SDK's
-      `OpenBoxNetworkError`. Bootstrap/token-exchange failures must propagate;
-      the base client applies fail_open only to ordinary governance transport errors.
-    - Any OTHER exception (e.g. a malformed Core 200 body the base parser
-      cannot decode) is a transport-shaped fault, NOT a governance verdict:
-      routed through `_network_fallback_result` so fail_open returns `None`
-      (never crash the graph on a Core hiccup) and fail_closed raises
-      `OpenBoxNetworkError` — matching the legacy httpx catch-all exactly.
+      event->envelope mapping, raised by the strict gate before any send) is
+      logged at ERROR and raised as `OpenBoxConfigError`: an event Core never
+      evaluated must not let its action through.
+    - Every other base error (auth, refusal, a fail_closed outage) is raised as
+      this SDK's error: the base SDK already applied its policy, and none of
+      them may turn into a fail-open ALLOW.
+    - Anything else propagates unchanged. The base SDK raises a non-httpx send
+      error on purpose so it fails closed; it is never laundered into `None`.
     """
     try:
         result = await gate.aevaluate(to_envelope(event))
-    except _CoreContractError:
-        return None
-    except _CoreOpenBoxError as e:
-        # Auth, refusal or a fail_closed outage: the base SDK already applied
-        # its policy. Never launder one of its errors into a fail-open ALLOW.
-        _raise_core_error(e)
+    except _CoreContractError as e:
+        _logger.error("OpenBox built an invalid governance event — action blocked: %s", e)
+        raise OpenBoxConfigError(f"Invalid governance event: {e}") from e
     except Exception as e:
-        return _network_fallback_result(on_api_error, f"Governance gate error: {e}")
+        _fail_closed(e)
     return _collapse_client_synthesized_fallback(result)
 
 
@@ -376,7 +383,7 @@ class GovernanceClient:
         if self._core_client is not None:
             try:
                 await self._core_client.avalidate_api_key()
-            except _CoreOpenBoxConfigError as exc:
+            except _CoreOpenBoxError as exc:
                 _raise_core_error(exc)
             return
 
@@ -467,8 +474,8 @@ class GovernanceClient:
 
         if self._gate is not None:
             try:
-                return await _gate_evaluate(self._gate, event, self._on_api_error)
-            except OpenBoxError:
+                return await _gate_evaluate(self._gate, event)
+            except Exception:
                 self._forget_failed_event(event, server_event_type)
                 raise
 
@@ -480,20 +487,21 @@ class GovernanceClient:
         if self._core_client is not None:
             try:
                 result = await self._core_client.aevaluate(payload)
-            except _CoreOpenBoxError as exc:
+            except Exception as exc:
                 self._forget_failed_event(event, server_event_type)
-                _raise_core_error(exc)
+                _fail_closed(exc)
             return _collapse_client_synthesized_fallback(result)
 
+        # Never evaluated: a resend must reach Core, not dedup to ALLOW.
         try:
-            data = await self._apost(_EVALUATE_PATH, payload)
-            return _verdict_from_response_data(data)
-        except (_CoreUnavailable, OpenBoxError) as e:
-            # Never evaluated: a resend must reach Core, not dedup to ALLOW.
+            return _verdict_from_response_data(await self._apost(_EVALUATE_PATH, payload))
+        except _CoreUnavailable as e:
             self._forget_failed_event(event, server_event_type)
-            if isinstance(e, OpenBoxError):
-                raise
-            return _network_fallback_result(self._on_api_error, str(e))
+            _network_fallback_result(self._on_api_error, str(e))
+            return None
+        except Exception as e:
+            self._forget_failed_event(event, server_event_type)
+            _fail_closed(e)
 
     def evaluate_event_sync(
         self, event: LangChainGovernanceEvent
@@ -517,9 +525,9 @@ class GovernanceClient:
         if self._core_client is not None:
             try:
                 result = self._core_client.evaluate(payload)
-            except _CoreOpenBoxError as exc:
+            except Exception as exc:
                 self._forget_failed_event(event, server_event_type)
-                _raise_core_error(exc)
+                _fail_closed(exc)
             return _collapse_client_synthesized_fallback(result)
 
         if os.environ.get("OPENBOX_DEBUG") == "1":
@@ -531,14 +539,14 @@ class GovernanceClient:
             )
 
         try:
-            data = self._post(_EVALUATE_PATH, payload)
-            return _verdict_from_response_data(data)
-        except (_CoreUnavailable, OpenBoxError) as e:
-            # Never evaluated: a resend must reach Core, not dedup to ALLOW.
+            return _verdict_from_response_data(self._post(_EVALUATE_PATH, payload))
+        except _CoreUnavailable as e:
             self._forget_failed_event(event, server_event_type)
-            if isinstance(e, OpenBoxError):
-                raise
-            return _network_fallback_result(self._on_api_error, str(e))
+            _network_fallback_result(self._on_api_error, str(e))
+            return None
+        except Exception as e:
+            self._forget_failed_event(event, server_event_type)
+            _fail_closed(e)
 
     async def poll_approval(self, params: ApprovalPollParams) -> ApprovalResponse | None:
         """Poll for HITL approval status.
@@ -554,7 +562,8 @@ class GovernanceClient:
                 result = await self._core_client.apoll_approval(
                     params.workflow_id, params.run_id, params.activity_id
                 )
-            except _CoreOpenBoxConfigError as exc:
+            except _CoreOpenBoxError as exc:
+                # A refusal or rejected identity ends the wait as this SDK's error.
                 _raise_core_error(exc)
             return ApprovalResponse.from_result(result) if result is not None else None
 
@@ -567,6 +576,8 @@ class GovernanceClient:
                     "activity_id": params.activity_id,
                 },
             )
+            if not isinstance(data, dict):
+                return None  # no decision in the body: still pending
             # SDK-side expiration check — run on the raw dict BEFORE parsing
             # (matches openbox_core.client.check_expiration's own call order:
             # check_expiration(data) then ApprovalResult.from_dict(data)).
@@ -576,8 +587,8 @@ class GovernanceClient:
             # "expiration not confirmed" instead of aborting the whole poll.
             check_expiration(data)
             return parse_approval_response(data)
-        except GovernanceBlockedError:
-            raise  # a refusal ends the wait; it is never "still pending"
+        except OpenBoxError:
+            raise  # a refusal or rejected identity ends the wait; never "still pending"
         except Exception:
             return None
 
@@ -593,11 +604,12 @@ class GovernanceClient:
         if self._core_client is not None:
             try:
                 result = await self._core_client.aevaluate(payload)
-            except _CoreOpenBoxError as exc:
-                _raise_core_error(exc)
-            if _collapse_client_synthesized_fallback(result) is None:
+            except Exception as exc:
+                _fail_closed(exc)
+            response = _collapse_client_synthesized_fallback(result)
+            if response is None:
                 return None
-            return dict(result.raw)
+            return {**result.raw, "verdict": response.verdict.value}
 
         if os.environ.get("OPENBOX_DEBUG") == "1":
             import json
@@ -607,10 +619,13 @@ class GovernanceClient:
             )
 
         try:
-            return await self._apost(_EVALUATE_PATH, payload)
+            data = await self._apost(_EVALUATE_PATH, payload)
         except _CoreUnavailable as e:
             _network_fallback_result(self._on_api_error, str(e))
             return None
+        except Exception as e:
+            _fail_closed(e)
+        return _wire_body(data)
 
     @staticmethod
     def halt_response(reason: str) -> GovernanceVerdictResponse:
@@ -621,67 +636,68 @@ class GovernanceClient:
     # Private helpers
     # ─────────────────────────────────────────────────────────────
 
-    async def _apost(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """POST to Core on this client's own transport and return the 2xx body.
+    async def _apost(self, path: str, payload: dict[str, Any]) -> Any:
+        """POST to Core on this client's own transport and return the decoded 2xx body.
 
-        A refusal raises at once. The first attempt gets the full per-request
-        timeout, so a slow Core answers exactly as before. An outage (5xx,
-        timeout, network) is retried with backoff only in whatever is left of
-        that timeout — in practice after fast failures (reset, refused, 5xx);
-        each attempt is freshly signed. What is still failing raises
-        ``_CoreUnavailable`` for the caller's ``on_api_error`` policy. Other 4xx
-        are not retried.
+        Same rules as the base SDK, through its retry helper: a refusal raises at
+        once; an outage (5xx, timeout, connection error) is retried inside the
+        timeout, the first attempt keeping all of it; every attempt is freshly
+        signed, and every attempt of one evaluation carries the same
+        ``Idempotency-Key``. An outage that outlasts its retries, or another 4xx,
+        raises ``_CoreUnavailable`` for ``on_api_error``. Any non-httpx error
+        propagates: it is not an outage and must never fail open.
         """
         body = _json_body(payload)
-        deadline = time.monotonic() + self._timeout
-        attempt_timeout = self._timeout  # the first attempt keeps the full per-request timeout
-        for backoff in (*_RETRY_BACKOFF_SECONDS, None):
-            try:
-                response = await self._get_client().post(
-                    f"{self._api_url}{path}",
-                    headers=self._headers(method="POST", pathname=path, body=body),
-                    content=body,
-                    timeout=attempt_timeout,
-                )
-                return _response_body(response)
-            except _CoreUnavailable as e:
-                failure = e
-            except OpenBoxError:
-                raise
-            except Exception as e:
-                failure = _CoreUnavailable(f"Governance API unreachable: {e}", retry=True)
-            await asyncio.sleep(_retry_pause(failure, backoff, deadline))
-            attempt_timeout = max(deadline - time.monotonic(), 0.001)  # retries get what is left
-        raise AssertionError("unreachable")  # pragma: no cover
+        url = f"{self._api_url}{path}"
+        client = self._get_client()
+        idempotency_key = uuid.uuid4().hex
 
-    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        async def send(timeout: Any) -> httpx.Response:
+            headers = self._credentials(path, body)
+            if path == _EVALUATE_PATH:
+                headers[IDEMPOTENCY_HEADER] = headers[REQUEST_ID_HEADER] = idempotency_key
+            return await client.post(url, headers=headers, content=body, timeout=timeout)
+
+        try:
+            response = await asend_with_outage_retry(send, self._timeout)
+        except _CoreGovernanceAPIError as e:
+            raise _CoreUnavailable(str(e)) from e
+        return _response_body(response)
+
+    def _post(self, path: str, payload: dict[str, Any]) -> Any:
         """Blocking :meth:`_apost`."""
         body = _json_body(payload)
-        deadline = time.monotonic() + self._timeout
-        attempt_timeout = self._timeout  # the first attempt keeps the full per-request timeout
-        for backoff in (*_RETRY_BACKOFF_SECONDS, None):
-            try:
-                response = self._get_sync_client().post(
-                    f"{self._api_url}{path}",
-                    headers=self._headers(method="POST", pathname=path, body=body),
-                    content=body,
-                    timeout=attempt_timeout,
-                )
-                return _response_body(response)
-            except _CoreUnavailable as e:
-                failure = e
-            except OpenBoxError:
-                raise
-            except Exception as e:
-                failure = _CoreUnavailable(f"Governance API unreachable: {e}", retry=True)
-            time.sleep(_retry_pause(failure, backoff, deadline))
-            attempt_timeout = max(deadline - time.monotonic(), 0.001)  # retries get what is left
-        raise AssertionError("unreachable")  # pragma: no cover
+        url = f"{self._api_url}{path}"
+        client = self._get_sync_client()
+        idempotency_key = uuid.uuid4().hex
+
+        def send(timeout: Any) -> httpx.Response:
+            headers = self._credentials(path, body)
+            if path == _EVALUATE_PATH:
+                headers[IDEMPOTENCY_HEADER] = headers[REQUEST_ID_HEADER] = idempotency_key
+            return client.post(url, headers=headers, content=body, timeout=timeout)
+
+        try:
+            response = send_with_outage_retry(send, self._timeout)
+        except _CoreGovernanceAPIError as e:
+            raise _CoreUnavailable(str(e)) from e
+        return _response_body(response)
 
     def _forget_failed_event(self, event: LangChainGovernanceEvent, event_type: str) -> None:
         """A caller retrying a rejected event must authenticate again, never dedup to ALLOW."""
         if event.activity_id and self._dedup_run == (event.workflow_id, event.run_id):
             self._dedup_sent.discard((event.activity_id, event_type))
+
+    def _credentials(self, path: str, body: bytes) -> dict[str, str]:
+        """Signed headers for one POST attempt. Failing to build them is never an
+        outage, so it blocks in every mode, as in the base SDK."""
+        try:
+            return self._headers(method="POST", pathname=path, body=body)
+        except OpenBoxError:
+            raise
+        except Exception as exc:
+            msg = f"Could not obtain or attach OpenBox credentials: {exc}"
+            raise OpenBoxConfigError(msg) from exc
 
     def _headers(self, *, method: str, pathname: str, body: bytes | str | None) -> dict[str, str]:
         return build_auth_headers(
