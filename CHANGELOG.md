@@ -36,10 +36,12 @@
   timeout, every attempt of one evaluation shares one `Idempotency-Key` and
   `X-Request-ID`, and a non-httpx error fails closed without a retry. Log every
   fail-open at ERROR with Core's status and message.
-- A 2xx evaluate response with no valid verdict (not a JSON object, a missing,
-  null, empty or unknown verdict) blocks under every `on_api_error`, logged at
-  ERROR; a padded verdict such as `" block "` is a BLOCK, never an ALLOW. On
-  the approval route a missing decision still means pending. An invalid
+- A 2xx evaluate response with no valid verdict blocks under every
+  `on_api_error`, logged at ERROR. The verdict is read exactly, by the base SDK's
+  parser: only the five lowercase values Core sends; anything else (null, empty,
+  padded, another case, an alias, not a JSON object, not JSON) is malformed. The
+  v1.0 `action` field is read only when `verdict` is absent. On the approval route
+  a missing decision still means pending. An invalid
   governance event (`ContractError`) blocks, logged at ERROR, instead of being
   dropped. A failure to obtain or attach credentials blocks in every mode.
 

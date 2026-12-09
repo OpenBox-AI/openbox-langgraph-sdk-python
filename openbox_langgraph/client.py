@@ -9,7 +9,7 @@ import os
 import uuid
 from collections.abc import Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import httpx
@@ -100,14 +100,15 @@ logging.getLogger("openbox_core.client").addFilter(_alarm_filter)
 
 
 def _wire_body(body: Any) -> dict[str, Any]:
-    """A 2xx evaluate body with its verdict read strictly, by the base SDK's
-    ``parse_wire_verdict``, and written back normalized.
+    """A 2xx evaluate body with its verdict read by the base SDK's exact
+    ``parse_wire_verdict`` and written back as ``verdict``.
 
-    Not a JSON object, or no verdict in Core's vocabulary: a contract
-    violation that blocks under every ``on_api_error``, logged at ERROR —
-    never the loose parser's ALLOW. The normalized verdict also keeps a padded
-    one (``" block "``) from reaching ``EvaluationResult.from_dict``, which
-    would read it as ALLOW.
+    Not a JSON object, or no verdict spelled exactly as Core sends it (the
+    v1.0 ``action`` only when ``verdict`` is absent): a contract violation
+    that blocks under every ``on_api_error``, logged at ERROR — never the
+    loose parser's ALLOW. Writing the parsed verdict back means a v1.0
+    ``action``-only body reaches ``EvaluationResult.from_dict`` and raw-dict
+    callers as the same verdict.
     """
     verdict = parse_wire_verdict(body)
     if verdict is None:
@@ -186,15 +187,11 @@ def _collapse_client_synthesized_fallback(
     it — never silently collapsed to `None`/implicit-ALLOW.
 
     The base SDK already logged the fallback at ERROR when it made it, and
-    already turned a malformed 2xx into a logged BLOCK. Its loose parser still
-    reads a padded verdict (``" block "``) as ALLOW, so the strict reading of
-    the body wins here.
+    already turned a malformed 2xx into a logged BLOCK with its exact
+    ``parse_wire_verdict``.
     """
     if result.fallback_used and result.verdict is _CoreVerdict.ALLOW and not result.raw:
         return None
-    wire = parse_wire_verdict(result.raw) if result.raw else None
-    if wire is not None and wire is not result.verdict:
-        result = replace(result, verdict=wire)
     return GovernanceVerdictResponse.from_result(result)
 
 

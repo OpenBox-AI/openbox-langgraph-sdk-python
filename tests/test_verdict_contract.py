@@ -1,17 +1,18 @@
 """A 200 from Core without a valid verdict is a contract violation, never an ALLOW.
 
-No body object, no verdict, a null, empty, non-string or unknown one, or a body
-that is not JSON: each blocks under every ``on_api_error`` and is logged at
-ERROR — on this client's own transport, and for the events this SDK sends
-through the base SDK on the default handler path. Both read the verdict with
-the base SDK's strict ``parse_wire_verdict`` (which, like Core's v1.0 contract,
-takes ``action`` when ``verdict`` is absent). A padded stop verdict
-(``" block "``) is a BLOCK, never the loose parser's ALLOW. On the approval
-route a missing or unknown decision means the approval is still pending.
+Both transports read the verdict with the base SDK's exact
+``parse_wire_verdict``. Core sends ``verdict`` as one of five lowercase strings,
+so anything else in it — null, empty, padded, another case, a v1.0 alias, a
+number — and a body that is not a JSON object or not JSON at all is a contract
+violation: it blocks under every ``on_api_error`` and is logged at ERROR. The
+v1.0 ``action`` field is read only when the ``verdict`` key is absent (a Core
+older than 2026-01-23). On the approval route a missing or unknown decision
+means the approval is still pending.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Annotated, Any, TypedDict
@@ -24,7 +25,7 @@ from langgraph.graph.message import add_messages
 
 from openbox_langgraph.client import ApprovalPollParams, GovernanceClient
 from openbox_langgraph.config import initialize
-from openbox_langgraph.errors import GovernanceBlockedError, GovernanceHaltError
+from openbox_langgraph.errors import GovernanceBlockedError
 from openbox_langgraph.langgraph_handler import (
     OpenBoxLangGraphHandler,
     OpenBoxLangGraphHandlerOptions,
@@ -34,6 +35,7 @@ from openbox_langgraph.types import LangChainGovernanceEvent, Verdict
 INVALID_200_BODIES = {
     "empty-object": b"{}",
     "null-verdict": b'{"verdict": null}',
+    "null-verdict-legacy-action": b'{"verdict": null, "action": "continue"}',
     "empty-verdict": b'{"verdict": ""}',
     "unknown-verdict": b'{"verdict": "blocked"}',
     "unknown-action": b'{"action": "proceed"}',
@@ -43,15 +45,20 @@ INVALID_200_BODIES = {
     "string-body": b'"allow"',
     "not-json": b"<html>ok</html>",
 }
-VALID = {
-    "BLOCK": Verdict.BLOCK,
-    "Require-Approval": Verdict.REQUIRE_APPROVAL,
-    "request_approval": Verdict.REQUIRE_APPROVAL,
-    "stop": Verdict.HALT,
-    "continue": Verdict.ALLOW,
-    "constrain": Verdict.CONSTRAIN,
-    " block ": Verdict.BLOCK,
-    "Halt\n": Verdict.HALT,
+# Close to a verdict but not one Core sends: each is a malformed body that
+# blocks — none may parse, least of all to ALLOW.
+NOT_EXACT = ["BLOCK", "Allow", "Require-Approval", "request_approval", "stop", "continue",
+             " block ", "Halt\n", "allow "]
+EXACT = {
+    ("verdict", "allow"): Verdict.ALLOW,
+    ("verdict", "constrain"): Verdict.CONSTRAIN,
+    ("verdict", "require_approval"): Verdict.REQUIRE_APPROVAL,
+    ("verdict", "block"): Verdict.BLOCK,
+    ("verdict", "halt"): Verdict.HALT,
+    # v1.0: only when the verdict key is absent
+    ("action", "continue"): Verdict.ALLOW,
+    ("action", "stop"): Verdict.HALT,
+    ("action", "require-approval"): Verdict.REQUIRE_APPROVAL,
 }
 
 
@@ -106,9 +113,10 @@ async def test_invalid_200_blocks_on_the_own_transport(content, on_api_error, ca
     assert _violation_logged(caplog)
 
 
-@pytest.mark.parametrize("raw,expected", VALID.items(), ids=VALID.keys())
-async def test_valid_verdicts_parse_exactly(raw, expected):
-    client = _client(json.dumps({"verdict": raw}).encode())
+@pytest.mark.parametrize("field_value,expected", EXACT.items(), ids=[f"{k}={v}" for k, v in EXACT])
+async def test_valid_verdicts_parse_exactly(field_value, expected):
+    field, value = field_value
+    client = _client(json.dumps({field: value}).encode())
 
     result = await client.evaluate_event(_event())
     await client.close()
@@ -116,11 +124,23 @@ async def test_valid_verdicts_parse_exactly(raw, expected):
     assert result is not None and result.verdict == expected
 
 
-@pytest.mark.parametrize("raw", [" block ", "Block ", " halt"])
-async def test_padded_stop_verdict_on_the_default_path_is_never_allow(monkeypatch, raw):
-    """The base SDK's loose parser reads a padded verdict as ALLOW; for every
-    event this SDK sends, the strict reading of the body wins."""
-    body = json.dumps({"verdict": raw, "reason": "padded"}).encode()
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+@pytest.mark.parametrize("raw", NOT_EXACT)
+async def test_non_exact_verdict_blocks_on_the_own_transport(raw, on_api_error, caplog):
+    client = _client(json.dumps({"verdict": raw}).encode(), on_api_error)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(GovernanceBlockedError):
+        await client.evaluate_event(_event())
+    await client.close()
+
+    assert _violation_logged(caplog)
+
+
+@pytest.mark.parametrize("raw", NOT_EXACT)
+async def test_non_exact_verdict_blocks_on_the_default_path(monkeypatch, raw):
+    """Through the base SDK's client the same body is a malformed response:
+    the prompt's SignalReceived blocks and the graph never runs."""
+    body = json.dumps({"verdict": raw}).encode()
 
     async def asend(self, request, **kwargs):
         return httpx.Response(200, content=body)
@@ -133,10 +153,13 @@ async def test_padded_stop_verdict_on_the_default_path_is_never_allow(monkeypatc
     effects: list[str] = []
     governed = OpenBoxLangGraphHandler(graph=_graph(effects))
     try:
-        with pytest.raises((GovernanceBlockedError, GovernanceHaltError), match="padded"):
-            await governed.ainvoke(
-                {"messages": [HumanMessage(content="hi")]},
-                config={"configurable": {"thread_id": "contract"}},
+        with pytest.raises(GovernanceBlockedError):
+            await asyncio.wait_for(
+                governed.ainvoke(
+                    {"messages": [HumanMessage(content="hi")]},
+                    config={"configurable": {"thread_id": "contract"}},
+                ),
+                5,
             )
     finally:
         await governed._core_runtime.aclose()
@@ -194,9 +217,12 @@ async def test_invalid_200_blocks_on_the_default_path(monkeypatch, caplog, conte
     )
     try:
         with caplog.at_level(logging.ERROR), pytest.raises(Exception) as caught:
-            await governed.ainvoke(
-                {"messages": [HumanMessage(content="hi")]},
-                config={"configurable": {"thread_id": "contract"}},
+            await asyncio.wait_for(
+                governed.ainvoke(
+                    {"messages": [HumanMessage(content="hi")]},
+                    config={"configurable": {"thread_id": "contract"}},
+                ),
+                5,
             )
     finally:
         await governed._core_runtime.aclose()
