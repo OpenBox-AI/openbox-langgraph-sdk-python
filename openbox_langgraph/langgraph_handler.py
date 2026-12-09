@@ -53,9 +53,14 @@ from openbox_langgraph.errors import (
 )
 from openbox_langgraph.hitl import HITLPollParams, poll_until_decision
 from openbox_langgraph.tool_activity_binding import (
+    _iter_tool_nodes,
     bind_tools_activity_scope,
     canonical_tool_input,
     turn_metadata,
+)
+from openbox_langgraph.tool_start_gate import (
+    ToolStartGate,
+    route_sync_tools_through_async_callbacks,
 )
 from openbox_langgraph.types import (
     GovernanceVerdictResponse,
@@ -322,6 +327,8 @@ class OpenBoxLangGraphHandler:
         # every tool event unconditionally", matching today's behavior exactly.
         self._activity_bridge: ActivityBridge | None = None
         self._activity_approvals: ActivityApprovalWaiter | None = None
+        # Per-turn tool-start holds for handlers whose consumer governs tool starts.
+        self._tool_start_gates: dict[str, ToolStartGate] = {}
 
         if opts.client:
             # Injected client (e.g. a test double, or a subclass overriding
@@ -614,6 +621,9 @@ class OpenBoxLangGraphHandler:
         failures can escape through any entry point, including wrapped errors.
         Clearing is idempotent for activities that were never aborted.
         """
+        gate = self._tool_start_gates.pop(workflow_id, None)
+        if gate is not None:
+            gate.close()
         if self._activity_approvals is not None:
             self._activity_approvals.end_turn(workflow_id)
         if self._core_runtime is None:
@@ -670,8 +680,13 @@ class OpenBoxLangGraphHandler:
         run_id: str,
         thread_id: str,
         pre_screen_response: GovernanceVerdictResponse | None,
+        stream_kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build the RunnableConfig with this turn's core callbacks.
+
+        With no bridge, the stream consumer governs tool starts, so a
+        ``ToolStartGate`` holds each tool body until its ToolStarted verdict is
+        enforced (see ``_process_event``).
 
         Note: tool-execution ``ActivityContext`` binding is NOT done via a
         callback — LangChain isolates callback context from the tool body, so a
@@ -760,6 +775,13 @@ class OpenBoxLangGraphHandler:
             )
             callbacks.append(OpenBoxLangChainCoreAsyncCallbackHandler(callback_options))
             callbacks.append(OpenBoxLangChainCoreSyncCallbackHandler(callback_options))
+        elif _stream_delivers_every_tool_start(stream_kwargs or {}):
+            gate = self._tool_start_gates[workflow_id] = ToolStartGate()
+            callbacks.append(gate)
+            try:
+                route_sync_tools_through_async_callbacks(list(_iter_tool_nodes(self._graph)))
+            except Exception as exc:  # an exotic graph keeps its own tool dispatch
+                _logger.debug("tool routing skipped: cannot introspect graph (%s)", exc)
         cfg = dict(config or {})
         cfg["callbacks"] = [*list(cfg.get("callbacks") or []), *callbacks]
         # Carry this turn's ids to the wrapped tools via their own RunnableConfig
@@ -822,6 +844,7 @@ class OpenBoxLangGraphHandler:
             run_id=run_id,
             thread_id=thread_id,
             pre_screen_response=pre_screen_response,
+            stream_kwargs=kwargs,
         )
 
         try:
@@ -886,6 +909,7 @@ class OpenBoxLangGraphHandler:
             run_id=run_id,
             thread_id=thread_id,
             pre_screen_response=pre_screen_response,
+            stream_kwargs=kwargs,
         )
 
         _debug = os.environ.get("OPENBOX_DEBUG") == "1"
@@ -982,6 +1006,7 @@ class OpenBoxLangGraphHandler:
             run_id=run_id,
             thread_id=thread_id,
             pre_screen_response=pre_screen_response,
+            stream_kwargs={**kwargs, "version": version},
         )
 
         try:
@@ -1019,7 +1044,38 @@ class OpenBoxLangGraphHandler:
         workflow_started_sent: bool = False,
         pre_screen_claim: _PreScreenClaim | None = None,
     ) -> None:
-        """Process a single LangGraph stream event through governance."""
+        """Process a single LangGraph stream event through governance.
+
+        A tool start held by this turn's ``ToolStartGate`` is released once its
+        verdict is enforced, or failed when enforcing it stopped the turn.
+        """
+        gate = self._tool_start_gates.get(workflow_id) if event.event == "on_tool_start" else None
+        try:
+            await self._govern_event(
+                event, thread_id, workflow_id, run_id, root_tracker, buffer,
+                workflow_started_sent=workflow_started_sent,
+                pre_screen_claim=pre_screen_claim,
+            )
+        except BaseException as exc:
+            if gate is not None:
+                gate.release(event.run_id, exc)
+            raise
+        if gate is not None:
+            gate.release(event.run_id)
+
+    async def _govern_event(
+        self,
+        event: LangGraphStreamEvent,
+        thread_id: str,
+        workflow_id: str,
+        run_id: str,
+        root_tracker: _RootRunTracker,
+        buffer: _RunBufferManager,
+        *,
+        workflow_started_sent: bool = False,
+        pre_screen_claim: _PreScreenClaim | None = None,
+    ) -> None:
+        """Map, send and enforce one stream event (see ``_process_event``)."""
         # ── C1/C7 — callback ownership, checked BEFORE `_map_event` runs its
         # side effects (trace registration, span creation). `event.run_id` IS
         # the canonical activity id for tool events (the ToolNode-seam wrapper
@@ -1970,6 +2026,18 @@ def _entry_signal_input(input: Any) -> Any:
     if isinstance(input, Command):
         return safe_serialize(input.resume if input.resume is not None else input.update)
     return safe_serialize(input)
+
+
+def _stream_delivers_every_tool_start(stream_kwargs: dict[str, Any]) -> bool:
+    """True when the v2 event stream reaches the consumer unfiltered.
+
+    ponytail: an ``include_*``/``exclude_*`` filter (or v1 stream) may never
+    deliver a tool's start to the consumer, so holding the tool would hang it;
+    those turns keep after-the-fact enforcement of tool starts.
+    """
+    if stream_kwargs.get("version", "v2") != "v2":
+        return False
+    return not any(key.startswith(("include_", "exclude_")) for key in stream_kwargs)
 
 
 def _extract_thread_id(config: dict[str, Any] | None) -> str:
