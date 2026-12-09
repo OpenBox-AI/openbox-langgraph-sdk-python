@@ -138,7 +138,7 @@ That's it. Your agent now sends governance events to OpenBox on every tool call,
 
 ### IAM v3 workload identity
 
-IAM v3 is provided by `openbox-sdk-python>=1.4.0`. The existing
+IAM v3 is provided by `openbox-sdk-python` (this package requires `>=1.4.1`). The existing
 `openbox-langchain-sdk-python` dependency remains at `>=1.0.0`; its callbacks
 use the same base runtime as the LangGraph handler and operation hooks.
 
@@ -174,15 +174,19 @@ implicit ALLOW or pending approval results. `validate=False` skips the startup
 network check only: the key is still validated locally, and runtime requests
 still authenticate.
 
-A deliberate refusal from Core (HTTP 401/402/403, or a body with `refusal: true`,
-such as `EVALUATION_CAP_REACHED`) always blocks, whatever `on_api_error` says, and
-is never retried. On a standalone `GovernanceClient` it raises
-`GovernanceBlockedError` with `refusal_reason`, `status_code` and `upgrade_url`.
-The first attempt keeps the full per-request timeout; outages (5xx, timeouts,
-network errors) are retried with backoff only in whatever that timeout has left,
-then follow `on_api_error`; other 4xx are not retried. Every
-fail-open is logged at ERROR: "OpenBox governance unavailable — action allowed
-without policy evaluation (fail_open)".
+With `openbox-sdk-python>=1.4.1` (required), a deliberate refusal from Core
+(HTTP 401/402/403, or a body with `refusal: true`, such as
+`EVALUATION_CAP_REACHED`) always blocks, whatever `on_api_error` says, and is
+never retried — on the default handler and on a standalone `GovernanceClient`.
+It raises `GovernanceBlockedError` with `refusal_reason`, `status_code` and
+`upgrade_url`; a 401/403 refusal is also an `OpenBoxAuthError`. The first
+attempt keeps the full per-request timeout; outages (5xx, timeouts, connection
+errors) are retried with backoff only in whatever that timeout has left, then
+follow `on_api_error`; other 4xx are not retried. Every fail-open is logged at
+ERROR: "OpenBox governance unavailable — action allowed without policy
+evaluation (fail_open)", with Core's status and message. A 2xx response without
+a valid verdict, and a failure to obtain or attach credentials, block under
+every `on_api_error`.
 
 The base SDK preserves rolling-upgrade compatibility: bootstrap HTTP 404, or
 HTTP 409 with `workload_identity_unavailable`, retains the configured legacy route.
