@@ -14,6 +14,12 @@
   The prompt is read from multimodal content blocks too; with no human text
   (custom state, `Command(resume=...)`), `SignalReceived` carries the input or
   the resume value instead of being skipped. A resume no longer crashes.
+- An approval wait (entry events, consumer-governed events, tools and hooks) ends
+  when the approval does: at its `approval_expiration_time`, moved by any poll that
+  reports a later one, with `ApprovalExpiredError` when no decision came. Before,
+  a wait re-polled forever while the approval endpoint was down. New optional
+  `hitl.max_wait_ms` hard cap (`ApprovalTimeoutError`); without a cap or an expiry
+  from Core, 300 s. Either way the operation never runs. Failed polls log at ERROR.
 - A stop raised by WorkflowStarted's own evaluation (a refusal, a malformed answer,
   an outage under `fail_closed`) now closes the run with WorkflowCompleted(failed).
 - `is_hitl_applicable("graph_root_start")` now returns True: a REQUIRE_APPROVAL

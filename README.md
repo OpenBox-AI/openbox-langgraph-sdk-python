@@ -351,6 +351,15 @@ nodes and earlier tool side effects are not replayed. Later approval requests wa
 independently, including through `astream_governed` and `astream_events`. Rejection
 raises `ApprovalRejectedError`; expiration raises `ApprovalExpiredError`.
 
+A wait lasts as long as the approval: until Core decides it or its
+`approval_expiration_time` (from the verdict, moved by any poll that reports a later
+one) passes. If that time passes with no decision — for example because the approval
+endpoint is unreachable, which is logged at ERROR on every failed poll — the wait ends
+with `ApprovalExpiredError` and the operation never runs. `max_wait_ms` adds an
+optional hard cap (`ApprovalTimeoutError`); when Core reports no expiry and no cap is
+set, a wait ends after 300 s. On an entry event or a consumer-governed event these
+stops surface as `GovernanceHaltError`.
+
 Async operations await the decision without blocking the event loop. Synchronous
 tools wait in their executor thread. A synchronous operation called directly on the
 event-loop thread cannot safely suspend its stack, so pending approval raises
@@ -361,6 +370,7 @@ Cancelling the governed turn also stops pending approval waits.
 |---|---|---|---|
 | `enabled` | `bool` | `False` | Enable HITL polling |
 | `poll_interval_ms` | `int` | `5000` | How often to poll for a decision |
+| `max_wait_ms` | `int \| None` | `None` | Optional hard cap on one approval wait; ends it fail-closed |
 | `skip_tool_types` | `set[str]` | `set()` | Tools that never wait for HITL |
 
 ---

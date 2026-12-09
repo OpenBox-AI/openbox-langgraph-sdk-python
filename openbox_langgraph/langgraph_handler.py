@@ -553,6 +553,7 @@ class OpenBoxLangGraphHandler:
                     activity_type=event.activity_type or event.event_type,
                 ),
                 self._config.hitl,
+                expires_at=response.approval_expiration_time,
             )
         except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
             raise GovernanceHaltError(str(e)) from e
@@ -1166,6 +1167,7 @@ class OpenBoxLangGraphHandler:
                                 or event.name,
                             ),
                             self._config.hitl,
+                            expires_at=stashed_response.approval_expiration_time,
                         )
                     except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
                         raise GovernanceHaltError(str(e)) from e
@@ -1211,6 +1213,7 @@ class OpenBoxLangGraphHandler:
                                 or "llm_call",
                             ),
                             self._config.hitl,
+                            expires_at=stashed_response.approval_expiration_time,
                         )
                     except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
                         raise GovernanceHaltError(str(e)) from e
@@ -1316,6 +1319,7 @@ class OpenBoxLangGraphHandler:
                                     activity_type=llm_activity_type,
                                 ),
                                 self._config.hitl,
+                                expires_at=response.approval_expiration_time,
                             )
                 return
 
@@ -1346,6 +1350,7 @@ class OpenBoxLangGraphHandler:
                         activity_type=activity_type,
                     ),
                     self._config.hitl,
+                    expires_at=response.approval_expiration_time,
                 )
             except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
                 raise GovernanceHaltError(str(e)) from e
