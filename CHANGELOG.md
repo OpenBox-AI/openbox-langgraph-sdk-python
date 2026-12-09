@@ -14,6 +14,8 @@
   The prompt is read from multimodal content blocks too; with no human text
   (custom state, `Command(resume=...)`), `SignalReceived` carries the input or
   the resume value instead of being skipped. A resume no longer crashes.
+- A stop raised by WorkflowStarted's own evaluation (a refusal, a malformed answer,
+  an outage under `fail_closed`) now closes the run with WorkflowCompleted(failed).
 - `is_hitl_applicable("graph_root_start")` now returns True: a REQUIRE_APPROVAL
   on an entry event waits for a decision instead of raising
   `GovernanceBlockedError`.

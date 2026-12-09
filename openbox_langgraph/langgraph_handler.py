@@ -488,8 +488,11 @@ class OpenBoxLangGraphHandler:
                     activity_type=self._config.agent_name or "LangGraphRun",
                     activity_input=[safe_serialize(input)],
                 )
-                wf_response = await self._client.evaluate_event(wf_start)
+                # Set before the send: Core may have opened the run even when its
+                # own evaluation raises (a refusal, a malformed answer, an outage
+                # under fail_closed), and a stopped run must still be closed.
                 workflow_started_sent = True
+                wf_response = await self._client.evaluate_event(wf_start)
                 await self._enforce_entry_verdict(wf_response, wf_start, "graph_root_start")
 
             # ── 2. LLMStarted pre-screen — enforce guardrails on the user prompt

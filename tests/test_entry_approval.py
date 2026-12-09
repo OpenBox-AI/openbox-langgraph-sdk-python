@@ -22,13 +22,16 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from openbox_core.client import EvaluationClient
 from openbox_core.contracts.results import ApprovalResult, EvaluationResult, Verdict
+from openbox_core.errors import GovernanceAPIError as CoreGovernanceAPIError
 from openbox_core.errors import OpenBoxAuthError as CoreOpenBoxAuthError
+from openbox_core.errors import classify_refusal
 
 from openbox_langgraph.config import initialize
 from openbox_langgraph.errors import (
     GovernanceBlockedError,
     GovernanceHaltError,
     OpenBoxAuthError,
+    OpenBoxNetworkError,
 )
 from openbox_langgraph.langgraph_handler import (
     OpenBoxLangGraphHandler,
@@ -45,7 +48,7 @@ class State(TypedDict):
 class Core:
     """Core stand-in: per-event-type verdicts, scripted approval decisions."""
 
-    def __init__(self, verdicts: dict[str, EvaluationResult]) -> None:
+    def __init__(self, verdicts: dict[str, EvaluationResult | Exception]) -> None:
         self.verdicts = verdicts
         self.sent: list[dict[str, Any]] = []
         self.polls: list[str] = []
@@ -55,9 +58,12 @@ class Core:
     def evaluate(self, payload: dict[str, Any]) -> EvaluationResult:
         self.sent.append(payload)
         key = payload.get("activity_type") if payload.get("activity_type") == "write_note" else None
-        return self.verdicts.get(
+        outcome = self.verdicts.get(
             key or payload["event_type"], EvaluationResult(verdict=Verdict.ALLOW)
         )
+        if isinstance(outcome, Exception):
+            raise outcome  # the evaluation itself failed (refusal, outage, ...)
+        return outcome
 
     def poll(self, activity_id: str) -> ApprovalResult:
         self.polls.append(activity_id)
@@ -242,6 +248,29 @@ async def test_entry_stop_verdict_raises_before_the_graph(governed, event_type, 
     closed = [p for p in core.sent if p["event_type"] == "WorkflowCompleted"]
     # A session the SDK opened is closed; a stopped signal never opened one.
     assert len(closed) == (event_type == "WorkflowStarted")
+
+
+@pytest.mark.parametrize(
+    "failure,error",
+    [
+        (classify_refusal(402, b'{"refusal": true, "refusal_reason": "EVALUATION_CAP_REACHED"}'),
+         GovernanceBlockedError),
+        (CoreGovernanceAPIError("core unreachable"), OpenBoxNetworkError),
+    ],
+    ids=["refusal", "fail-closed-outage"],
+)
+async def test_workflow_started_that_raises_still_closes_the_run(governed, failure, error):
+    """WorkflowStarted's own evaluation raising (Core may have opened the run)
+    stops the turn and still closes the run."""
+    handler, core, effects, note = governed({"WorkflowStarted": failure})
+
+    with pytest.raises(error):
+        await asyncio.wait_for(run(handler), 2)
+
+    assert effects == []
+    assert not note.exists()
+    assert core.types() == ["SignalReceived", "WorkflowStarted", "WorkflowCompleted"]
+    assert core.sent[-1]["status"] == "failed"
 
 
 async def test_workflow_started_approval_waits_then_rejection_closes_the_turn(governed):
