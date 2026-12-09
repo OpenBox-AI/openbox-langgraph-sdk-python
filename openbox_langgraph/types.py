@@ -605,6 +605,10 @@ class HITLConfig:
     enabled: bool = True
     poll_interval_ms: int = 5_000
     skip_tool_types: set[str] = field(default_factory=set)
+    max_wait_ms: int | None = None
+    """Optional hard cap on one approval wait. Unset: wait until Core decides or
+    the approval's own expiry (300 s when Core reports none). Either way an
+    undecided wait ends fail-closed and the operation does not run."""
 
 
 DEFAULT_HITL_CONFIG = HITLConfig()

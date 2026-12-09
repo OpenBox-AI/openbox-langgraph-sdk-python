@@ -63,6 +63,7 @@ class WorkloadWire:
         self.clients: list[EvaluationClient] = []
         self.bootstrap_status = 200
         self.token_status = 200
+        self.token_error: Exception | None = None
         self.runtime_status = 200
         self.reject_payload: Callable[[dict[str, Any]], bool] | None = None
         self.runtime_body: dict[str, Any] = {"verdict": "allow"}
@@ -88,6 +89,8 @@ class WorkloadWire:
                 body = {"reason_code": "workload_identity_unavailable"}
             return httpx.Response(self.bootstrap_status, json=body)
         if str(request.url) == TOKEN_URL:
+            if self.token_error is not None:
+                raise self.token_error
             return httpx.Response(
                 self.token_status,
                 json={
@@ -415,9 +418,17 @@ async def test_rejected_identity_never_fails_open_or_stays_pending(
     assert wire.clients[0]._sync_client is None and wire.clients[0]._async_client is None
 
 
-@pytest.mark.parametrize("operation", ["async", "approval"])
+@pytest.mark.parametrize("operation", ["async", "sync", "raw", "approval"])
 @pytest.mark.parametrize(
-    "failure", ["bootstrap_auth", "bootstrap_outage", "metadata", "token_auth", "token_outage"]
+    "failure",
+    [
+        "bootstrap_auth",
+        "bootstrap_outage",
+        "metadata",
+        "token_auth",
+        "token_outage",
+        "token_timeout",
+    ],
 )
 async def test_bootstrap_and_token_failures_never_reach_governance(
     wire: WorkloadWire,
@@ -437,8 +448,10 @@ async def test_bootstrap_and_token_failures_never_reach_governance(
     elif failure == "token_auth":
         wire.token_status = 401
         expected = OpenBoxAuthError
-    else:
+    elif failure == "token_outage":
         wire.token_status = 503
+    else:
+        wire.token_error = httpx.ReadTimeout("token endpoint did not answer")
     client = GovernanceClient(api_url=API_URL, api_key=API_KEY, workload_private_key=workload_key)
     try:
         with pytest.raises(expected):

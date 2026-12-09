@@ -1,5 +1,58 @@
 # Changelog
 
+## Unreleased
+
+- Require `openbox-sdk-python>=1.4.1` (the release with refusals, outage
+  retries and strict verdict parsing). The default handler evaluates through it,
+  so the refusal, retry, fail-open logging and verdict rules below hold there
+  only with that release.
+- Enforce the user-prompt `SignalReceived` and `WorkflowStarted` verdicts before
+  the graph runs. BLOCK/HALT stop the turn; REQUIRE_APPROVAL waits with no node,
+  tool, file or LLM call, and an approval resumes the same turn once. Rejection,
+  expiry and a failed wait stop it. A pre-screen stop now raises even when
+  `send_chain_end_event` is off, and its closing event can no longer replace it.
+  The prompt is read from multimodal content blocks too; with no human text
+  (custom state, `Command(resume=...)`), `SignalReceived` carries the input or
+  the resume value instead of being skipped. A resume no longer crashes.
+- An approval wait (entry events, consumer-governed events, tools and hooks) ends
+  when the approval does: at its `approval_expiration_time`, moved by any poll that
+  reports a later one, with `ApprovalExpiredError` when no decision came. Before,
+  a wait re-polled forever while the approval endpoint was down. New optional
+  `hitl.max_wait_ms` hard cap (`ApprovalTimeoutError`); without a cap or an expiry
+  from Core, 300 s. Either way the operation never runs. Failed polls log at ERROR.
+- A stop raised by WorkflowStarted's own evaluation (a refusal, a malformed answer,
+  an outage under `fail_closed`) now closes the run with WorkflowCompleted(failed).
+- `is_hitl_applicable("graph_root_start")` now returns True: a REQUIRE_APPROVAL
+  on an entry event waits for a decision instead of raising
+  `GovernanceBlockedError`.
+- The closing `WorkflowCompleted` of a stopped turn sends `error` as
+  `{type, message}`, which Core accepts. If Core cannot take it, a WARNING is
+  logged, never the fail-open alarm: no action ran.
+- Give hooks inside a tool the same `activity_input` list as the tool's
+  ActivityStarted (`[args]` plus the `__openbox` sentinel), on the callback,
+  ToolNode-binding and trace-fallback paths, so an `activity_input[0]` rule
+  no longer blocks a permitted tool through its own file/HTTP/DB hooks.
+- Handlers with an injected client (and subagent-gated handlers) hold each tool
+  until its `ToolStarted` verdict is enforced: a pending approval or a refusal
+  no longer lets the tool run first. A sync tool invoked outside a `ToolNode`
+  keeps after-the-fact enforcement (logged at WARNING).
+- Block on Core refusals (401/402/403 or `refusal: true`, the boolean or the
+  string "true") regardless of `on_api_error`, without retrying, on both
+  transports. A 401/403 refusal is also still an `OpenBoxAuthError` (an
+  `OpenBoxSigningError` with `reason_code` for a rejected signature). Retry
+  outages through the base SDK's helper: the first attempt keeps the full
+  timeout, every attempt of one evaluation shares one `Idempotency-Key` and
+  `X-Request-ID`, and a non-httpx error fails closed without a retry. Log every
+  fail-open at ERROR with Core's status and message.
+- A 2xx evaluate response with no valid verdict blocks under every
+  `on_api_error`, logged at ERROR. The verdict is read exactly, by the base SDK's
+  parser: only the five lowercase values Core sends; anything else (null, empty,
+  padded, another case, an alias, not a JSON object, not JSON) is malformed. The
+  v1.0 `action` field is read only when `verdict` is absent. On the approval route
+  a missing decision still means pending. An invalid
+  governance event (`ContractError`) blocks, logged at ERROR, instead of being
+  dropped. A failure to obtain or attach credentials blocks in every mode.
+
 ## 1.2.0
 
 - Resume approved tools and operation hooks in place, preserving their activity IDs

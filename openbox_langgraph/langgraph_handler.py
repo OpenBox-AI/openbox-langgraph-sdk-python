@@ -19,7 +19,8 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from openbox_core.errors import OpenBoxConfigError as _CoreOpenBoxConfigError
+from langgraph.types import Command
+from openbox_core.errors import OpenBoxError as _CoreOpenBoxError
 from openbox_langchain import (
     ActivityBridge,
     OpenBoxLangChainCoreAsyncCallbackHandler,
@@ -37,7 +38,7 @@ from openbox_langgraph.activity_context_binding import (
     should_dual_write,
     unregister_activity,
 )
-from openbox_langgraph.client import GovernanceClient
+from openbox_langgraph.client import GovernanceClient, telemetry_only
 from openbox_langgraph.config import get_global_config, merge_config
 from openbox_langgraph.core_adapter import LangGraphFrameworkAdapter
 from openbox_langgraph.core_runtime import create_core_runtime, get_trace_registry
@@ -51,7 +52,16 @@ from openbox_langgraph.errors import (
     _raise_core_error,
 )
 from openbox_langgraph.hitl import HITLPollParams, poll_until_decision
-from openbox_langgraph.tool_activity_binding import bind_tools_activity_scope, turn_metadata
+from openbox_langgraph.tool_activity_binding import (
+    _iter_tool_nodes,
+    bind_tools_activity_scope,
+    canonical_tool_input,
+    turn_metadata,
+)
+from openbox_langgraph.tool_start_gate import (
+    ToolStartGate,
+    route_sync_tools_through_async_callbacks,
+)
 from openbox_langgraph.types import (
     GovernanceVerdictResponse,
     LangChainGovernanceEvent,
@@ -60,6 +70,7 @@ from openbox_langgraph.types import (
     safe_serialize,
 )
 from openbox_langgraph.verdict_handler import (
+    VerdictContext,
     enforce_verdict,
     lang_graph_event_to_context,
 )
@@ -316,6 +327,8 @@ class OpenBoxLangGraphHandler:
         # every tool event unconditionally", matching today's behavior exactly.
         self._activity_bridge: ActivityBridge | None = None
         self._activity_approvals: ActivityApprovalWaiter | None = None
+        # Per-turn tool-start holds for handlers whose consumer governs tool starts.
+        self._tool_start_gates: dict[str, ToolStartGate] = {}
 
         if opts.client:
             # Injected client (e.g. a test double, or a subclass overriding
@@ -397,12 +410,19 @@ class OpenBoxLangGraphHandler:
 
     async def _pre_screen_input(
         self,
-        input: dict[str, Any],
+        input: Any,
         workflow_id: str,
         run_id: str,
         graph_input: dict[str, Any] | None = None,
     ) -> tuple[bool, GovernanceVerdictResponse | None]:
-        """Send WorkflowStarted + LLMStarted governance events before the stream starts.
+        """Send and enforce the turn's entry events before the graph runs.
+
+        Order: SignalReceived (the user prompt), WorkflowStarted, then the
+        LLMStarted pre-screen. Each verdict is enforced as soon as it arrives,
+        before the next event is sent and before any node, tool, file or LLM
+        call runs: BLOCK/HALT/failed guardrails raise, REQUIRE_APPROVAL waits
+        here. An approval resumes this same turn; nothing is re-sent, so there
+        is no second approval request. A rejection, expiry or failed wait raises.
 
         Returns (workflow_started_sent, pre_screen_response):
         - workflow_started_sent: True if WorkflowStarted was sent (suppress duplicate
@@ -413,149 +433,160 @@ class OpenBoxLangGraphHandler:
 
         Unlike the callback handler (which LangGraph's runner silently swallows),
         exceptions raised here propagate directly to the ainvoke/astream_governed
-        caller — so GuardrailsValidationError, GovernanceHaltError, GovernanceBlockedError
-        all reach the user's except block and halt the session correctly.
+        caller. When the turn stops after WorkflowStarted went out, a best-effort
+        WorkflowCompleted(failed) closes it first.
         """
-        # ── 0. SignalReceived — fire before WorkflowStarted so the dashboard shows
-        # the user prompt as the trigger that initiated the session.
-        # Extract the last human message from the input as the signal payload.
-        _sig_messages = input.get("messages") or []
-        _user_prompt: str | None = None
-        for _msg in reversed(_sig_messages):
-            if isinstance(_msg, dict):
-                if _msg.get("role") in ("user", "human"):
-                    _user_prompt = _msg.get("content") or None
-                    break
-            elif hasattr(_msg, "type") and _msg.type in ("human", "generic"):
-                _c = _msg.content
-                _user_prompt = _c if isinstance(_c, str) else None
-                break
-        if _user_prompt:
-            sig_event = LangChainGovernanceEvent(
+        workflow_started_sent = False
+        human_texts = _human_message_texts(input)
+        try:
+            # ── 0. SignalReceived — fire before WorkflowStarted so the dashboard
+            # shows the user prompt as the trigger that initiated the session.
+            # Core creates the session from it when it comes first. Without a
+            # human text prompt (custom state, a resume Command, image-only
+            # content) the best available input stands in, so a SignalReceived
+            # rule still applies.
+            signal_input = (human_texts[-1] if human_texts else "") or _entry_signal_input(input)
+            if signal_input in (None, "", {}, []):
+                _logger.warning(
+                    "[OpenBox] entry governance skipped for %s: the turn has no input "
+                    "to send as SignalReceived",
+                    workflow_id,
+                )
+            else:
+                sig_event = LangChainGovernanceEvent(
+                    source="workflow-telemetry",
+                    event_type="SignalReceived",
+                    workflow_id=workflow_id,
+                    run_id=run_id,
+                    workflow_type=self._config.agent_name or "LangGraphRun",
+                    task_queue=self._config.task_queue,
+                    timestamp=rfc3339_now(),
+                    session_id=self._config.session_id,
+                    activity_id=f"{run_id}-sig",
+                    activity_type="user_prompt",
+                    signal_name="user_prompt",
+                    signal_args=[signal_input],
+                )
+                await self._enforce_entry_verdict(
+                    await self._client.evaluate_event(sig_event), sig_event, "graph_root_start"
+                )
+
+            # ── 1. WorkflowStarted — must precede any ActivityStarted so the
+            # dashboard has a session to attach the guardrail event to. Gated on
+            # send_chain_start_event only, NOT on send_llm_start_event.
+            if self._config.send_chain_start_event:
+                wf_start = LangChainGovernanceEvent(
+                    source="workflow-telemetry",
+                    event_type="WorkflowStarted",
+                    workflow_id=workflow_id,
+                    run_id=run_id,
+                    workflow_type=self._config.agent_name or "LangGraphRun",
+                    task_queue=self._config.task_queue,
+                    timestamp=rfc3339_now(),
+                    session_id=self._config.session_id,
+                    activity_id=f"{run_id}-wf",
+                    activity_type=self._config.agent_name or "LangGraphRun",
+                    activity_input=[safe_serialize(input)],
+                )
+                # Set before the send: Core may have opened the run even when its
+                # own evaluation raises (a refusal, a malformed answer, an outage
+                # under fail_closed), and a stopped run must still be closed.
+                workflow_started_sent = True
+                wf_response = await self._client.evaluate_event(wf_start)
+                await self._enforce_entry_verdict(wf_response, wf_start, "graph_root_start")
+
+            # ── 2. LLMStarted pre-screen — enforce guardrails on the user prompt
+            if not self._config.send_llm_start_event:
+                return workflow_started_sent, None
+
+            prompt_parts = [text for text in human_texts if text]
+            if not prompt_parts:
+                return workflow_started_sent, None
+            prompt_text = "\n".join(prompt_parts)
+
+            gov = LangChainGovernanceEvent(
                 source="workflow-telemetry",
-                event_type="SignalReceived",
+                event_type="LLMStarted",
                 workflow_id=workflow_id,
                 run_id=run_id,
                 workflow_type=self._config.agent_name or "LangGraphRun",
                 task_queue=self._config.task_queue,
                 timestamp=rfc3339_now(),
                 session_id=self._config.session_id,
-                activity_id=f"{run_id}-sig",
-                activity_type="user_prompt",
-                signal_name="user_prompt",
-                signal_args=[_user_prompt],
+                activity_id=f"{run_id}-pre",
+                activity_type="llm_call",
+                activity_input=[{"prompt": prompt_text}],
+                prompt=prompt_text,
             )
-            await self._client.evaluate_event(sig_event)
+            response = await self._client.evaluate_event(gov)
+            await self._enforce_entry_verdict(response, gov, "llm_start")
+        except Exception as exc:
+            if workflow_started_sent and self._config.send_chain_end_event:
+                await self._close_stopped_turn(workflow_id, run_id, exc)
+            raise
 
-        # ── 1. WorkflowStarted — must precede any ActivityStarted so the dashboard
-        # creates a session to attach the guardrail event to (mirrors both SDKs).
-        # Gated on send_chain_start_event only, NOT on send_llm_start_event.
-        if self._config.send_chain_start_event:
-            wf_start = LangChainGovernanceEvent(
-                source="workflow-telemetry",
-                event_type="WorkflowStarted",
-                workflow_id=workflow_id,
-                run_id=run_id,
-                workflow_type=self._config.agent_name or "LangGraphRun",
-                task_queue=self._config.task_queue,
-                timestamp=rfc3339_now(),
-                session_id=self._config.session_id,
-                activity_id=f"{run_id}-wf",
-                activity_type=self._config.agent_name or "LangGraphRun",
-                activity_input=[safe_serialize(input)],
+        return workflow_started_sent, response
+
+    async def _enforce_entry_verdict(
+        self,
+        response: GovernanceVerdictResponse | None,
+        event: LangChainGovernanceEvent,
+        context: VerdictContext,
+    ) -> None:
+        """Raise on a stop verdict; wait in place on REQUIRE_APPROVAL.
+
+        Uses the same approval wait as every other pre-graph approval. A
+        rejection, expiry or timeout becomes ``GovernanceHaltError`` (cause
+        chained); a failed wait (e.g. rejected credentials) propagates as is.
+        """
+        if response is None:
+            return
+        if not enforce_verdict(response, context).requires_hitl:
+            return
+        try:
+            await poll_until_decision(
+                self._client,
+                HITLPollParams(
+                    workflow_id=event.workflow_id,
+                    run_id=event.run_id,
+                    activity_id=event.activity_id or "",
+                    activity_type=event.activity_type or event.event_type,
+                ),
+                self._config.hitl,
+                expires_at=response.approval_expiration_time,
             )
-            await self._client.evaluate_event(wf_start)
-            workflow_started_sent = True
-        else:
-            workflow_started_sent = False
+        except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
+            raise GovernanceHaltError(str(e)) from e
 
-        # ── 2. LLMStarted pre-screen — enforce guardrails on the user prompt
-        if not self._config.send_llm_start_event:
-            return workflow_started_sent, None
+    async def _close_stopped_turn(self, workflow_id: str, run_id: str, error: Exception) -> None:
+        """Best-effort WorkflowCompleted(failed) for a turn stopped before its graph ran.
 
-        messages = input.get("messages") or []
-        prompt_parts: list[str] = []
-        for msg in messages:
-            if isinstance(msg, dict):
-                role = msg.get("role", "")
-                content = msg.get("content", "")
-                if role in ("user", "human") and isinstance(content, str):
-                    prompt_parts.append(content)
-            elif hasattr(msg, "type") and msg.type in ("human", "generic"):
-                c = msg.content
-                if isinstance(c, str):
-                    prompt_parts.append(c)
-        if not prompt_parts:
-            return workflow_started_sent, None
-        prompt_text = "\n".join(prompt_parts)
-
-        gov = LangChainGovernanceEvent(
+        Core may already have closed the session (a HALT does) and reject this
+        event; that must never replace the stop the caller is owed.
+        """
+        wf_end = LangChainGovernanceEvent(
             source="workflow-telemetry",
-            event_type="LLMStarted",
+            event_type="WorkflowCompleted",
             workflow_id=workflow_id,
             run_id=run_id,
             workflow_type=self._config.agent_name or "LangGraphRun",
             task_queue=self._config.task_queue,
             timestamp=rfc3339_now(),
             session_id=self._config.session_id,
-            activity_id=f"{run_id}-pre",
-            activity_type="llm_call",
-            activity_input=[{"prompt": prompt_text}],
-            prompt=prompt_text,
+            activity_id=f"{run_id}-wf",
+            activity_type=self._config.agent_name or "LangGraphRun",
+            status="failed",
+            # Core decodes ErrorInfo here; a bare string is rejected (HTTP 400).
+            error={"type": type(error).__name__, "message": str(error)},
         )
-
-        response = await self._client.evaluate_event(gov)
-        if response is None:
-            return workflow_started_sent, None
-
-        # Enforce — exceptions propagate directly to the caller here.
-        # If blocked/halted, close the WorkflowStarted session first so the
-        # dashboard doesn't show an orphaned open session.
-        enforcement_error: Exception | None = None
         try:
-            result = enforce_verdict(response, "llm_start")
-        except Exception as exc:
-            enforcement_error = exc
-            result = None  # type: ignore[assignment]
-
-        if (
-            enforcement_error is not None
-            and workflow_started_sent
-            and self._config.send_chain_end_event
-        ):
-            wf_end = LangChainGovernanceEvent(
-                source="workflow-telemetry",
-                event_type="WorkflowCompleted",
-                workflow_id=workflow_id,
-                run_id=run_id,
-                workflow_type=self._config.agent_name or "LangGraphRun",
-                task_queue=self._config.task_queue,
-                timestamp=rfc3339_now(),
-                session_id=self._config.session_id,
-                activity_id=f"{run_id}-wf",
-                activity_type=self._config.agent_name or "LangGraphRun",
-                status="failed",
-                error=str(enforcement_error),
+            # The turn already stopped: a failed close lets no action run.
+            with telemetry_only():
+                await self._client.evaluate_event(wf_end)
+        except Exception:
+            _logger.warning(
+                "[OpenBox] could not close stopped turn %s", workflow_id, exc_info=True
             )
-            await self._client.evaluate_event(wf_end)
-            raise enforcement_error
-
-        if result and result.requires_hitl:
-            try:
-                await poll_until_decision(
-                    self._client,
-                    HITLPollParams(
-                        workflow_id=workflow_id,
-                        run_id=run_id,
-                        activity_id=f"{run_id}-pre",
-                        activity_type="llm_call",
-                    ),
-                    self._config.hitl,
-                )
-            except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
-                raise GovernanceHaltError(str(e)) from e
-
-        return workflow_started_sent, response
 
     def _cleanup_turn(self, workflow_id: str) -> None:
         """Drop this turn's core-runtime dual-write bindings + abort marks.
@@ -594,6 +625,9 @@ class OpenBoxLangGraphHandler:
         failures can escape through any entry point, including wrapped errors.
         Clearing is idempotent for activities that were never aborted.
         """
+        gate = self._tool_start_gates.pop(workflow_id, None)
+        if gate is not None:
+            gate.close()
         if self._activity_approvals is not None:
             self._activity_approvals.end_turn(workflow_id)
         if self._core_runtime is None:
@@ -650,8 +684,13 @@ class OpenBoxLangGraphHandler:
         run_id: str,
         thread_id: str,
         pre_screen_response: GovernanceVerdictResponse | None,
+        stream_kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build the RunnableConfig with this turn's core callbacks.
+
+        With no bridge, the stream consumer governs tool starts, so a
+        ``ToolStartGate`` holds each tool body until its ToolStarted verdict is
+        enforced (see ``_process_event``).
 
         Note: tool-execution ``ActivityContext`` binding is NOT done via a
         callback — LangChain isolates callback context from the tool body, so a
@@ -740,6 +779,13 @@ class OpenBoxLangGraphHandler:
             )
             callbacks.append(OpenBoxLangChainCoreAsyncCallbackHandler(callback_options))
             callbacks.append(OpenBoxLangChainCoreSyncCallbackHandler(callback_options))
+        elif _stream_delivers_every_tool_start(stream_kwargs or {}):
+            gate = self._tool_start_gates[workflow_id] = ToolStartGate()
+            callbacks.append(gate)
+            try:
+                route_sync_tools_through_async_callbacks(list(_iter_tool_nodes(self._graph)))
+            except Exception as exc:  # an exotic graph keeps its own tool dispatch
+                _logger.debug("tool routing skipped: cannot introspect graph (%s)", exc)
         cfg = dict(config or {})
         cfg["callbacks"] = [*list(cfg.get("callbacks") or []), *callbacks]
         # Carry this turn's ids to the wrapped tools via their own RunnableConfig
@@ -802,6 +848,7 @@ class OpenBoxLangGraphHandler:
             run_id=run_id,
             thread_id=thread_id,
             pre_screen_response=pre_screen_response,
+            stream_kwargs=kwargs,
         )
 
         try:
@@ -822,7 +869,7 @@ class OpenBoxLangGraphHandler:
                     output = stream_event.data.get("output")
                     if isinstance(output, dict):
                         final_output = output
-        except _CoreOpenBoxConfigError as exc:
+        except _CoreOpenBoxError as exc:
             _raise_core_error(exc)
         finally:
             # Pending activities wait in place; the graph is never replayed.
@@ -866,6 +913,7 @@ class OpenBoxLangGraphHandler:
             run_id=run_id,
             thread_id=thread_id,
             pre_screen_response=pre_screen_response,
+            stream_kwargs=kwargs,
         )
 
         _debug = os.environ.get("OPENBOX_DEBUG") == "1"
@@ -885,7 +933,7 @@ class OpenBoxLangGraphHandler:
                     pre_screen_claim=pre_screen_claim,
                 )
                 yield event
-        except _CoreOpenBoxConfigError as exc:
+        except _CoreOpenBoxError as exc:
             _raise_core_error(exc)
         finally:
             # Outermost `finally` on an async generator fires on normal
@@ -962,6 +1010,7 @@ class OpenBoxLangGraphHandler:
             run_id=run_id,
             thread_id=thread_id,
             pre_screen_response=pre_screen_response,
+            stream_kwargs={**kwargs, "version": version},
         )
 
         try:
@@ -975,7 +1024,7 @@ class OpenBoxLangGraphHandler:
                     workflow_started_sent=workflow_started_sent,
                 )
                 yield event
-        except _CoreOpenBoxConfigError as exc:
+        except _CoreOpenBoxError as exc:
             _raise_core_error(exc)
         finally:
             # See astream_governed's identical finally for why this covers
@@ -999,7 +1048,38 @@ class OpenBoxLangGraphHandler:
         workflow_started_sent: bool = False,
         pre_screen_claim: _PreScreenClaim | None = None,
     ) -> None:
-        """Process a single LangGraph stream event through governance."""
+        """Process a single LangGraph stream event through governance.
+
+        A tool start held by this turn's ``ToolStartGate`` is released once its
+        verdict is enforced, or failed when enforcing it stopped the turn.
+        """
+        gate = self._tool_start_gates.get(workflow_id) if event.event == "on_tool_start" else None
+        try:
+            await self._govern_event(
+                event, thread_id, workflow_id, run_id, root_tracker, buffer,
+                workflow_started_sent=workflow_started_sent,
+                pre_screen_claim=pre_screen_claim,
+            )
+        except BaseException as exc:
+            if gate is not None:
+                gate.release(event.run_id, exc)
+            raise
+        if gate is not None:
+            gate.release(event.run_id)
+
+    async def _govern_event(
+        self,
+        event: LangGraphStreamEvent,
+        thread_id: str,
+        workflow_id: str,
+        run_id: str,
+        root_tracker: _RootRunTracker,
+        buffer: _RunBufferManager,
+        *,
+        workflow_started_sent: bool = False,
+        pre_screen_claim: _PreScreenClaim | None = None,
+    ) -> None:
+        """Map, send and enforce one stream event (see ``_process_event``)."""
         # ── C1/C7 — callback ownership, checked BEFORE `_map_event` runs its
         # side effects (trace registration, span creation). `event.run_id` IS
         # the canonical activity id for tool events (the ToolNode-seam wrapper
@@ -1087,6 +1167,7 @@ class OpenBoxLangGraphHandler:
                                 or event.name,
                             ),
                             self._config.hitl,
+                            expires_at=stashed_response.approval_expiration_time,
                         )
                     except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
                         raise GovernanceHaltError(str(e)) from e
@@ -1132,6 +1213,7 @@ class OpenBoxLangGraphHandler:
                                 or "llm_call",
                             ),
                             self._config.hitl,
+                            expires_at=stashed_response.approval_expiration_time,
                         )
                     except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
                         raise GovernanceHaltError(str(e)) from e
@@ -1237,6 +1319,7 @@ class OpenBoxLangGraphHandler:
                                     activity_type=llm_activity_type,
                                 ),
                                 self._config.hitl,
+                                expires_at=response.approval_expiration_time,
                             )
                 return
 
@@ -1267,6 +1350,7 @@ class OpenBoxLangGraphHandler:
                         activity_type=activity_type,
                     ),
                     self._config.hitl,
+                    expires_at=response.approval_expiration_time,
                 )
             except (ApprovalRejectedError, ApprovalExpiredError, ApprovalTimeoutError) as e:
                 raise GovernanceHaltError(str(e)) from e
@@ -1540,6 +1624,13 @@ class OpenBoxLangGraphHandler:
                 buf.subagent_name = subagent_name
 
             tool_type = self._resolve_tool_type(name, subagent_name)
+            # One construction for the start event AND the trace-registered hook
+            # context, so a rule on activity_input[0] sees the same shape on both.
+            tool_activity_input = canonical_tool_input(
+                _unwrap_tool_input(data.get("input")),
+                tool_type=tool_type,
+                subagent_name=subagent_name,
+            )
 
             # Create OTel span to propagate trace context across asyncio.Task boundaries.
             # Tool execution happens in a spawned Task with a new OTel context — this span
@@ -1569,7 +1660,7 @@ class OpenBoxLangGraphHandler:
                             run_id=run_id,
                             activity_id=event_run_id,
                             activity_type=name,
-                            activity_input=safe_serialize(data.get("input")),
+                            activity_input=tool_activity_input,
                             langgraph_node=langgraph_node,
                             langgraph_step=langgraph_step,
                             tool_type=tool_type,
@@ -1581,7 +1672,6 @@ class OpenBoxLangGraphHandler:
                 if buf is not None:
                     buf.otel_span = tool_span
                     buf.otel_token = token
-            tool_input = _unwrap_tool_input(data.get("input"))
             # NOTE: No internal span here. In the Temporal SDK, @traced spans
             # fire DURING activity execution — after ActivityStarted is stored
             # in Core.  Firing here would race with the ToolStarted event below
@@ -1598,9 +1688,7 @@ class OpenBoxLangGraphHandler:
                 session_id=self._config.session_id,
                 activity_id=event_run_id,
                 activity_type=name,
-                activity_input=self._enrich_activity_input(
-                    [safe_serialize(tool_input)], tool_type, subagent_name
-                ),
+                activity_input=tool_activity_input,
                 tool_name=name,
                 tool_type=tool_type,
                 tool_input=safe_serialize(data.get("input")),
@@ -1628,29 +1716,10 @@ class OpenBoxLangGraphHandler:
                 if buf.otel_token is not None:
                     otel_context.detach(buf.otel_token)
                 buf.otel_span.end()
-                # Update the same trace-id binding to the COMPLETED activity
-                # identity for the brief window a completion hook could still
-                # resolve it, then unregister — the trace's underlying OTel
-                # span is now ended, so nothing else will ever look it up again.
+                # The span is ended, so nothing resolves this trace any more.
+                # Drop the binding; never re-register it with the tool OUTPUT
+                # as activity_input, which would contradict the start shape.
                 if trace_id and should_dual_write(self._core_runtime):
-                    register_activity(
-                        self._core_runtime,
-                        trace_id,
-                        build_activity_context(
-                            config=self._config,
-                            workflow_id=workflow_id,
-                            run_id=run_id,
-                            activity_id=completed_activity_id,
-                            activity_type=name,
-                            activity_input=data.get("output"),
-                            langgraph_node=langgraph_node,
-                            langgraph_step=langgraph_step,
-                            tool_type=tool_type,
-                            tool_name=name,
-                            subagent_name=subagent_name,
-                            parent_ids=event.parent_ids,
-                        ),
-                    )
                     unregister_activity(self._core_runtime, trace_id)
 
             buffer.remove(event_run_id)
@@ -1923,6 +1992,61 @@ def create_openbox_graph_handler(
 # ═══════════════════════════════════════════════════════════════════
 # Private helpers
 # ═══════════════════════════════════════════════════════════════════
+
+def _message_content_text(content: Any) -> str:
+    """Text of message content, read as ``BaseMessage.text`` reads it: a string,
+    or the joined text blocks of multimodal (list) content."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        block if isinstance(block, str) else block["text"]
+        for block in content
+        if isinstance(block, str)
+        or (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    )
+
+
+def _human_message_texts(input: Any) -> list[str]:
+    """Text of each human message in the turn input, oldest first ("" when a
+    message has no text). Empty for custom state, a ``Command`` or ``None``."""
+    messages = input.get("messages") if isinstance(input, dict) else None
+    if not isinstance(messages, (list, tuple)):
+        return []
+    texts: list[str] = []
+    for msg in messages:
+        if isinstance(msg, dict):
+            if msg.get("role") in ("user", "human"):
+                texts.append(_message_content_text(msg.get("content")))
+        elif getattr(msg, "type", None) in ("human", "generic"):
+            texts.append(_message_content_text(getattr(msg, "content", None)))
+    return texts
+
+
+def _entry_signal_input(input: Any) -> Any:
+    """What the turn's SignalReceived carries when there is no human text prompt:
+    a resume's answer, else the serialized input."""
+    if isinstance(input, Command):
+        return safe_serialize(input.resume if input.resume is not None else input.update)
+    return safe_serialize(input)
+
+
+def _stream_delivers_every_tool_start(stream_kwargs: dict[str, Any]) -> bool:
+    """True when the v2 event stream reaches the consumer unfiltered.
+
+    ponytail: an ``include_*``/``exclude_*`` filter (or v1 stream) may never
+    deliver a tool's start to the consumer, so holding the tool would hang it;
+    those turns keep after-the-fact enforcement of tool starts.
+    """
+    if stream_kwargs.get("version", "v2") != "v2":
+        return False
+    return not any(key.startswith(("include_", "exclude_")) for key in stream_kwargs)
+
 
 def _extract_thread_id(config: dict[str, Any] | None) -> str:
     """Extract thread_id from a LangGraph RunnableConfig dict."""

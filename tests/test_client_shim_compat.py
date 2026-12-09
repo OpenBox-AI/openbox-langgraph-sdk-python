@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from openbox_langgraph.client import GovernanceClient
-from openbox_langgraph.errors import OpenBoxError, OpenBoxNetworkError
+from openbox_langgraph.errors import GovernanceBlockedError, OpenBoxError
 from openbox_langgraph.types import GovernanceVerdictResponse, LangChainGovernanceEvent, Verdict
 
 
@@ -82,18 +82,18 @@ async def test_base_result_fields_pass_through() -> None:
     assert resp.diagnostics == [{"k": "v"}]
 
 
-@pytest.mark.asyncio
-async def test_core_errors_do_not_leak_under_fail_closed() -> None:
-    # A body the base parser chokes on, under fail_closed, must surface as a
-    # LangGraph OpenBoxError subclass — never a raw core/JSON exception.
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_core_errors_do_not_leak_under_either_policy(on_api_error: str) -> None:
+    # A 200 that is not JSON is a contract violation: it blocks under both
+    # policies as this SDK's error — never a raw core/JSON exception.
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"not-json")
 
     client = GovernanceClient(
-        api_url="https://core.openbox.ai", api_key="obx_test_abc", on_api_error="fail_closed"
+        api_url="https://core.openbox.ai", api_key="obx_test_abc", on_api_error=on_api_error
     )
     client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    with pytest.raises(OpenBoxNetworkError) as exc:
+    with pytest.raises(GovernanceBlockedError) as exc:
         await client.evaluate_event(_event())
     await client.close()
     assert isinstance(exc.value, OpenBoxError)

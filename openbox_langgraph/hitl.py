@@ -1,17 +1,93 @@
-"""OpenBox LangGraph SDK — Human-in-the-Loop (HITL) approval polling."""
+"""OpenBox LangGraph SDK — Human-in-the-loop (HITL) approval polling."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from openbox_langgraph.client import ApprovalPollParams, GovernanceClient
 from openbox_langgraph.errors import (
     ApprovalExpiredError,
     ApprovalRejectedError,
+    ApprovalTimeoutError,
     GovernanceBlockedError,
 )
 from openbox_langgraph.types import HITLConfig, Verdict, verdict_should_stop
+
+_logger = logging.getLogger(__name__)
+
+# ponytail: only when Core reported no approval expiry and no max_wait_ms is set,
+# so an approval with no known lifetime cannot hang the run.
+_FALLBACK_MAX_WAIT_S = 300.0
+
+
+def _expiry(value: str | None) -> float | None:
+    """``approval_expiration_time`` as epoch seconds — ISO ``Z``/offset or the DB
+    ``YYYY-MM-DD HH:MM:SS`` form (naive = UTC) — or None when absent or unreadable."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00").replace(" ", "T"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
+class ApprovalDeadline:
+    """When an approval wait ends, fail-closed, if no decision has come.
+
+    The approval lives as long as Core keeps it: its ``approval_expiration_time``
+    from the verdict, moved by every poll that carries one. Once that passes with
+    no terminal answer (polls failing or still pending), the approval is expired
+    (``ApprovalExpiredError``), never allowed. ``HITLConfig.max_wait_ms`` is an
+    optional hard cap (``ApprovalTimeoutError``); with no cap and no known expiry
+    a 300 s fallback applies. Either way the waiting operation does not run.
+    """
+
+    def __init__(self, config: HITLConfig, expires_at: str | None, what: str) -> None:
+        self._started = time.monotonic()
+        self._expires_at = _expiry(expires_at)
+        self._cap_ms = config.max_wait_ms
+        self._what = what
+
+    def update(self, expires_at: str | None) -> None:
+        self._expires_at = _expiry(expires_at) or self._expires_at
+
+    def _limit_s(self) -> float | None:
+        if self._cap_ms is not None:
+            return self._cap_ms / 1000.0
+        return None if self._expires_at is not None else _FALLBACK_MAX_WAIT_S
+
+    def check(self) -> None:
+        """Raise once the approval has expired or the wait limit is spent."""
+        if self._expires_at is not None and time.time() >= self._expires_at:
+            raise ApprovalExpiredError(f"Approval expired for {self._what}")
+        limit = self._limit_s()
+        if limit is not None and time.monotonic() - self._started >= limit:
+            raise ApprovalTimeoutError(limit * 1000.0)
+
+    def pause(self, poll_interval_s: float) -> float:
+        """Seconds to the next poll, waking exactly at the expiry or the limit."""
+        waits = [poll_interval_s]
+        if self._expires_at is not None:
+            waits.append(self._expires_at - time.time())
+        limit = self._limit_s()
+        if limit is not None:
+            waits.append(self._started + limit - time.monotonic())
+        return max(min(waits), 0.0)
+
+
+def log_failed_poll(what: str) -> None:
+    _logger.error(
+        "OpenBox approval poll failed for %s; the operation stays held until the "
+        "approval is decided or expires",
+        what,
+    )
 
 
 @dataclass
@@ -28,27 +104,26 @@ async def poll_until_decision(
     client: GovernanceClient,
     params: HITLPollParams,
     config: HITLConfig,
+    expires_at: str | None = None,
 ) -> None:
-    """Block until governance approves or rejects.
+    """Block until governance approves, rejects, or the approval runs out.
 
-    Polls OpenBox Core indefinitely until a terminal verdict is received.
-    The server controls approval expiration — the SDK does not impose a deadline.
-
-    Resolves (returns None) when approval is granted (ALLOW verdict).
-    Raises on rejection, expiry, or HALT/BLOCK verdict.
-
-    Args:
-        client: The governance HTTP client.
-        params: Identifiers for the pending approval.
-        config: HITL polling configuration (poll_interval_ms).
+    Resolves (returns None) when approval is granted (ALLOW verdict). Waits at
+    most as long as the approval lives (``expires_at``, the verdict's
+    ``approval_expiration_time``) or ``config.max_wait_ms`` — see
+    ``ApprovalDeadline``. A failed poll is logged at ERROR and retried.
 
     Raises:
-        ApprovalExpiredError: When the approval window has expired (server-side).
+        ApprovalExpiredError: The approval expired (server-side, or its expiry
+            passed with no terminal answer).
+        ApprovalTimeoutError: The wait limit ran out with the approval pending.
         ApprovalRejectedError: When approval is explicitly rejected.
         GovernanceBlockedError: When verdict is BLOCK.
     """
+    what = f"{params.activity_type} (activity_id={params.activity_id})"
+    deadline = ApprovalDeadline(config, expires_at, what)
     while True:
-        await asyncio.sleep(config.poll_interval_ms / 1000.0)
+        await asyncio.sleep(deadline.pause(config.poll_interval_ms / 1000.0))
 
         response = await client.poll_approval(
             ApprovalPollParams(
@@ -59,30 +134,28 @@ async def poll_until_decision(
         )
 
         if response is None:
-            # API unreachable — keep polling (fail-open for HITL)
-            continue
+            log_failed_poll(what)
+        else:
+            if response.expired:
+                raise ApprovalExpiredError(f"Approval expired for {what}")
 
-        if response.expired:
-            msg = (
-                f"Approval expired for {params.activity_type} "
-                f"(activity_id={params.activity_id})"
-            )
-            raise ApprovalExpiredError(msg)
+            verdict = response.verdict
+            reason = response.reason
 
-        verdict = response.verdict
-        reason = response.reason
+            if verdict == Verdict.ALLOW:
+                return
 
-        if verdict == Verdict.ALLOW:
-            return
+            # HALT or any stop verdict → rejected
+            if verdict_should_stop(verdict):
+                msg = reason or f"Approval rejected for {params.activity_type}"
+                raise ApprovalRejectedError(msg)
 
-        # HALT or any stop verdict → rejected
-        if verdict_should_stop(verdict):
-            msg = reason or f"Approval rejected for {params.activity_type}"
-            raise ApprovalRejectedError(msg)
+            # BLOCK specifically
+            if verdict == Verdict.BLOCK:
+                msg = reason or f"Approval rejected for {params.activity_type}"
+                raise GovernanceBlockedError("block", msg, params.activity_id)
 
-        # BLOCK specifically
-        if verdict == Verdict.BLOCK:
-            msg = reason or f"Approval rejected for {params.activity_type}"
-            raise GovernanceBlockedError("block", msg, params.activity_id)
+            # Still pending (REQUIRE_APPROVAL / CONSTRAIN)
+            deadline.update(response.approval_expiration_time)
 
-        # Still pending (REQUIRE_APPROVAL / CONSTRAIN) — keep polling
+        deadline.check()

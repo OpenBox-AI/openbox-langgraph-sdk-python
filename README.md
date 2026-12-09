@@ -138,7 +138,7 @@ That's it. Your agent now sends governance events to OpenBox on every tool call,
 
 ### IAM v3 workload identity
 
-IAM v3 is provided by `openbox-sdk-python>=1.4.0`. The existing
+IAM v3 is provided by `openbox-sdk-python` (this package requires `>=1.4.1`). The existing
 `openbox-langchain-sdk-python` dependency remains at `>=1.0.0`; its callbacks
 use the same base runtime as the LangGraph handler and operation hooks.
 
@@ -173,6 +173,20 @@ bootstrap/token service outages raise `OpenBoxNetworkError`; these do not become
 implicit ALLOW or pending approval results. `validate=False` skips the startup
 network check only: the key is still validated locally, and runtime requests
 still authenticate.
+
+With `openbox-sdk-python>=1.4.1` (required), a deliberate refusal from Core
+(HTTP 401/402/403, or a body with `refusal: true`, such as
+`EVALUATION_CAP_REACHED`) always blocks, whatever `on_api_error` says, and is
+never retried — on the default handler and on a standalone `GovernanceClient`.
+It raises `GovernanceBlockedError` with `refusal_reason`, `status_code` and
+`upgrade_url`; a 401/403 refusal is also an `OpenBoxAuthError`. The first
+attempt keeps the full per-request timeout; outages (5xx, timeouts, connection
+errors) are retried with backoff only in whatever that timeout has left, then
+follow `on_api_error`; other 4xx are not retried. Every fail-open is logged at
+ERROR: "OpenBox governance unavailable — action allowed without policy
+evaluation (fail_open)", with Core's status and message. A 2xx response without
+a valid verdict, and a failure to obtain or attach credentials, block under
+every `on_api_error`.
 
 The base SDK preserves rolling-upgrade compatibility: bootstrap HTTP 404, or
 HTTP 409 with `workload_identity_unavailable`, retains the configured legacy route.
@@ -337,6 +351,15 @@ nodes and earlier tool side effects are not replayed. Later approval requests wa
 independently, including through `astream_governed` and `astream_events`. Rejection
 raises `ApprovalRejectedError`; expiration raises `ApprovalExpiredError`.
 
+A wait lasts as long as the approval: until Core decides it or its
+`approval_expiration_time` (from the verdict, moved by any poll that reports a later
+one) passes. If that time passes with no decision — for example because the approval
+endpoint is unreachable, which is logged at ERROR on every failed poll — the wait ends
+with `ApprovalExpiredError` and the operation never runs. `max_wait_ms` adds an
+optional hard cap (`ApprovalTimeoutError`); when Core reports no expiry and no cap is
+set, a wait ends after 300 s. On an entry event or a consumer-governed event these
+stops surface as `GovernanceHaltError`.
+
 Async operations await the decision without blocking the event loop. Synchronous
 tools wait in their executor thread. A synchronous operation called directly on the
 event-loop thread cannot safely suspend its stack, so pending approval raises
@@ -347,6 +370,7 @@ Cancelling the governed turn also stops pending approval waits.
 |---|---|---|---|
 | `enabled` | `bool` | `False` | Enable HITL polling |
 | `poll_interval_ms` | `int` | `5000` | How often to poll for a decision |
+| `max_wait_ms` | `int \| None` | `None` | Optional hard cap on one approval wait; ends it fail-closed |
 | `skip_tool_types` | `set[str]` | `set()` | Tools that never wait for HITL |
 
 ---
