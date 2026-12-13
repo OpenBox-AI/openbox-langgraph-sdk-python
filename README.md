@@ -368,7 +368,7 @@ Cancelling the governed turn also stops pending approval waits.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `bool` | `False` | Enable HITL polling |
+| `enabled` | `bool` | `True` | Wait for a human decision. `False`: a `REQUIRE_APPROVAL` is rejected at once (`ApprovalRejectedError`, `GovernanceHaltError` on an entry or consumer-governed event) and the operation never runs |
 | `poll_interval_ms` | `int` | `5000` | How often to poll for a decision |
 | `max_wait_ms` | `int \| None` | `None` | Optional hard cap on one approval wait; ends it fail-closed |
 | `skip_tool_types` | `set[str]` | `set()` | Tools that never wait for HITL |

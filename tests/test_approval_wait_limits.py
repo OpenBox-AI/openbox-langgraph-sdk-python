@@ -30,6 +30,7 @@ from openbox_langgraph.client import GovernanceClient
 from openbox_langgraph.config import initialize
 from openbox_langgraph.errors import (
     ApprovalExpiredError,
+    ApprovalRejectedError,
     ApprovalTimeoutError,
     GovernanceHaltError,
     OpenBoxError,
@@ -291,3 +292,54 @@ async def test_tool_approval_decided_in_the_last_poll_interval_is_approved(
     await _run(handler)
 
     assert effects == ["llm", "tool", "llm"]
+
+
+# hitl.enabled=False: a REQUIRE_APPROVAL is rejected at once, nothing is polled
+# and the operation never runs (as in the CrewAI and Mastra SDKs).
+def _never_polled(polls: list[int]):
+    def approval() -> httpx.Response:
+        polls.append(1)
+        return httpx.Response(200, json={"verdict": "allow"})
+
+    return approval
+
+
+@pytest.mark.parametrize("path", ["default", "injected"])
+async def test_hitl_disabled_rejects_an_entry_approval_without_polling(monkeypatch, path):
+    polls: list[int] = []
+    respond = _core(
+        _is_signal, {"approval_expiration_time": _expires_in(60)}, _never_polled(polls)
+    )
+    effects: list[str] = []
+    handler = _handler(monkeypatch, respond, path, effects, hitl={"enabled": False})
+
+    with pytest.raises(GovernanceHaltError, match="HITL is disabled") as caught:
+        await _run(handler)
+
+    assert isinstance(caught.value.__cause__, ApprovalRejectedError)
+    assert effects == []
+    assert polls == []
+
+
+@pytest.mark.parametrize("async_tool", [False, True], ids=["sync-tool", "async-tool"])
+async def test_hitl_disabled_rejects_a_tool_approval_without_polling(monkeypatch, async_tool):
+    def is_tool_start(body: dict[str, Any]) -> bool:
+        return body.get("activity_type") == "send_report" and body.get(
+            "event_type"
+        ) == "ActivityStarted" and not body.get("hook_trigger")
+
+    polls: list[int] = []
+    respond = _core(
+        is_tool_start, {"approval_expiration_time": _expires_in(60)}, _never_polled(polls)
+    )
+    effects: list[str] = []
+    handler = _handler(
+        monkeypatch, respond, "default", effects, async_tool=async_tool,
+        hitl={"enabled": False},
+    )
+
+    with pytest.raises(OpenBoxError, match="HITL is disabled"):
+        await _run(handler)
+
+    assert "tool" not in effects
+    assert polls == []

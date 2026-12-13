@@ -17,7 +17,7 @@ from openbox_langgraph.errors import (
     OpenBoxConfigError,
     _raise_core_error,
 )
-from openbox_langgraph.hitl import ApprovalDeadline, log_failed_poll
+from openbox_langgraph.hitl import ApprovalDeadline, log_failed_poll, refuse_when_disabled
 from openbox_langgraph.types import HITLConfig
 
 _Stop = ApprovalExpiredError | ApprovalRejectedError | ApprovalTimeoutError
@@ -132,7 +132,11 @@ class ActivityApprovalWaiter:
         what = f"{ctx.activity_type} (activity_id={ctx.activity_id})"
         return ApprovalDeadline(self._config, result.approval_expiration_time, what)
 
+    def _refuse_when_disabled(self, ctx: ActivityContext) -> None:
+        refuse_when_disabled(self._config, f"{ctx.activity_type} (activity_id={ctx.activity_id})")
+
     async def wait(self, result: EvaluationResult, ctx: ActivityContext) -> None:
+        self._refuse_when_disabled(ctx)
         turn = self._turn(ctx)
         if self._reuse_decision(turn, ctx, result):
             return
@@ -149,6 +153,7 @@ class ActivityApprovalWaiter:
             await asyncio.sleep(deadline.pause(self._config.poll_interval_ms / 1000.0))
 
     def wait_sync(self, result: EvaluationResult, ctx: ActivityContext) -> None:
+        self._refuse_when_disabled(ctx)
         turn = self._turn(ctx)
         if self._reuse_decision(turn, ctx, result):
             return

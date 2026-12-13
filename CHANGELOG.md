@@ -24,6 +24,10 @@
   approval as expired (PROD-1246, as the base SDK). Core sends the approval's
   expiry with every answer and the wait wakes at it, so an approval given in the
   last poll interval used to end as `ApprovalExpiredError`.
+- `hitl.enabled` is honoured. With `False`, a `REQUIRE_APPROVAL` is rejected at
+  once without polling and the operation never runs, as in the CrewAI and Mastra
+  SDKs; before, the flag was ignored and every approval was waited on. The default
+  stays `True` (the README wrongly said `False`).
 - A stop raised by WorkflowStarted's own evaluation (a refusal, a malformed answer,
   an outage under `fail_closed`) now closes the run.
 - `is_hitl_applicable("graph_root_start")` now returns True: a REQUIRE_APPROVAL

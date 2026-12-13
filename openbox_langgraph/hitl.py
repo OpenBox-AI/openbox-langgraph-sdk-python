@@ -82,6 +82,16 @@ class ApprovalDeadline:
         return max(min(waits), 0.0)
 
 
+def refuse_when_disabled(config: HITLConfig, what: str) -> None:
+    """With ``hitl.enabled`` off, a REQUIRE_APPROVAL is never waited on: it is
+    rejected and the operation does not run (as in the CrewAI and Mastra SDKs)."""
+    if not config.enabled:
+        raise ApprovalRejectedError(
+            f"Approval required for {what}, but HITL is disabled (hitl.enabled=False); "
+            "the operation does not run"
+        )
+
+
 def log_failed_poll(what: str) -> None:
     _logger.error(
         "OpenBox approval poll failed for %s; the operation stays held until the "
@@ -117,10 +127,12 @@ async def poll_until_decision(
         ApprovalExpiredError: The approval expired (server-side, or its expiry
             passed with no terminal answer).
         ApprovalTimeoutError: The wait limit ran out with the approval pending.
-        ApprovalRejectedError: When approval is explicitly rejected.
+        ApprovalRejectedError: When approval is explicitly rejected, or at once
+            when ``config.enabled`` is False (nothing is polled).
         GovernanceBlockedError: When verdict is BLOCK.
     """
     what = f"{params.activity_type} (activity_id={params.activity_id})"
+    refuse_when_disabled(config, what)
     deadline = ApprovalDeadline(config, expires_at, what)
     while True:
         await asyncio.sleep(deadline.pause(config.poll_interval_ms / 1000.0))
