@@ -239,3 +239,55 @@ async def test_tool_wait_ends_at_the_approvals_expiry_when_polls_fail(
 
     assert "tool" not in effects
     assert any(r.levelno == logging.ERROR and FAILED_POLL in r.getMessage() for r in caplog.records)
+
+
+def _approved_late(expires_at: str, approved_at: float):
+    """Core's poll answer: allow once decided, always carrying the approval's
+    expiry (Core reports approval_expiration_time with every answer)."""
+
+    def approval() -> httpx.Response:
+        verdict = "allow" if time.monotonic() >= approved_at else "require_approval"
+        return httpx.Response(
+            200, json={"verdict": verdict, "approval_expiration_time": expires_at}
+        )
+
+    return approval
+
+
+# PROD-1246: an allow that arrives together with "expired" is still approved.
+# Approved 0.1 s in, the approval expires at 0.4 s, polls every 5 s: the wait
+# wakes exactly at the expiry and reads allow plus a past expiry.
+@pytest.mark.parametrize("path", ["default", "injected"])
+async def test_entry_approval_decided_in_the_last_poll_interval_is_approved(monkeypatch, path):
+    expiry = _expires_in(0.4)
+    approval = _approved_late(expiry, time.monotonic() + 0.1)
+    respond = _core(_is_signal, {"approval_expiration_time": expiry}, approval)
+    effects: list[str] = []
+    handler = _handler(monkeypatch, respond, path, effects, hitl={"poll_interval_ms": 5000})
+
+    await _run(handler)
+
+    assert effects == ["llm", "tool", "llm"]
+
+
+@pytest.mark.parametrize("async_tool", [False, True], ids=["sync-tool", "async-tool"])
+async def test_tool_approval_decided_in_the_last_poll_interval_is_approved(
+    monkeypatch, async_tool
+):
+    def is_tool_start(body: dict[str, Any]) -> bool:
+        return body.get("activity_type") == "send_report" and body.get(
+            "event_type"
+        ) == "ActivityStarted" and not body.get("hook_trigger")
+
+    expiry = _expires_in(0.4)
+    approval = _approved_late(expiry, time.monotonic() + 0.1)
+    respond = _core(is_tool_start, {"approval_expiration_time": expiry}, approval)
+    effects: list[str] = []
+    handler = _handler(
+        monkeypatch, respond, "default", effects, async_tool=async_tool,
+        hitl={"poll_interval_ms": 5000},
+    )
+
+    await _run(handler)
+
+    assert effects == ["llm", "tool", "llm"]

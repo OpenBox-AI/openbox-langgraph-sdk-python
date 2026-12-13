@@ -117,13 +117,16 @@ class ActivityApprovalWaiter:
     def _approved(response: ApprovalResult | None, ctx: ActivityContext) -> bool:
         if response is None:
             return False
+        # Allow before expired, as in hitl.poll_until_decision (PROD-1246).
+        if response.verdict is Verdict.ALLOW:
+            return True
         if response.expired:
             raise ApprovalExpiredError(f"Approval expired for {ctx.activity_type}")
         if response.verdict in (Verdict.BLOCK, Verdict.HALT):
             raise ApprovalRejectedError(
                 response.reason or f"Approval rejected for {ctx.activity_type}"
             )
-        return response.verdict is Verdict.ALLOW
+        return False
 
     def _deadline(self, result: EvaluationResult, ctx: ActivityContext) -> ApprovalDeadline:
         what = f"{ctx.activity_type} (activity_id={ctx.activity_id})"

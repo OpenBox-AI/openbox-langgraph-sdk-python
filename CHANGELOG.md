@@ -20,6 +20,10 @@
   a wait re-polled forever while the approval endpoint was down. New optional
   `hitl.max_wait_ms` hard cap (`ApprovalTimeoutError`); without a cap or an expiry
   from Core, 300 s. Either way the operation never runs. Failed polls log at ERROR.
+- An approval poll that answers allow is approved even when it also reports the
+  approval as expired (PROD-1246, as the base SDK). Core sends the approval's
+  expiry with every answer and the wait wakes at it, so an approval given in the
+  last poll interval used to end as `ApprovalExpiredError`.
 - A stop raised by WorkflowStarted's own evaluation (a refusal, a malformed answer,
   an outage under `fail_closed`) now closes the run with WorkflowCompleted(failed).
 - `is_hitl_applicable("graph_root_start")` now returns True: a REQUIRE_APPROVAL

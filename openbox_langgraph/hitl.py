@@ -136,14 +136,17 @@ async def poll_until_decision(
         if response is None:
             log_failed_poll(what)
         else:
-            if response.expired:
-                raise ApprovalExpiredError(f"Approval expired for {what}")
-
             verdict = response.verdict
             reason = response.reason
 
+            # Allow before expired: Core reports the approval's expiry with every
+            # answer, so a decision made in the last poll interval arrives as allow
+            # plus a past expiry. It is still an approval (PROD-1246, as the base SDK).
             if verdict == Verdict.ALLOW:
                 return
+
+            if response.expired:
+                raise ApprovalExpiredError(f"Approval expired for {what}")
 
             # HALT or any stop verdict → rejected
             if verdict_should_stop(verdict):
