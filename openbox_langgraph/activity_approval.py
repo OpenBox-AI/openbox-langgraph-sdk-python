@@ -13,18 +13,20 @@ from openbox_core.contracts.results import ApprovalResult, EvaluationResult, Ver
 from openbox_langgraph.errors import (
     ApprovalExpiredError,
     ApprovalRejectedError,
+    ApprovalTimeoutError,
     OpenBoxConfigError,
     _raise_core_error,
 )
+from openbox_langgraph.hitl import ApprovalDeadline, log_failed_poll, refuse_when_disabled
 from openbox_langgraph.types import HITLConfig
+
+_Stop = ApprovalExpiredError | ApprovalRejectedError | ApprovalTimeoutError
 
 
 @dataclass
 class _ApprovalTurn:
     cancelled: threading.Event = field(default_factory=threading.Event)
-    decisions: dict[
-        str, tuple[EvaluationResult, ApprovalExpiredError | ApprovalRejectedError | None]
-    ] = field(default_factory=dict)
+    decisions: dict[str, tuple[EvaluationResult, _Stop | None]] = field(default_factory=dict)
 
 
 class ActivityApprovalWaiter:
@@ -90,11 +92,18 @@ class ActivityApprovalWaiter:
         ctx: ActivityContext,
         result: EvaluationResult,
         response: ApprovalResult | None,
+        deadline: ApprovalDeadline,
     ) -> bool:
         self._check_cancelled(turn)
         try:
             approved = self._approved(response, ctx)
-        except (ApprovalExpiredError, ApprovalRejectedError) as exc:
+            if not approved:
+                if response is None:
+                    log_failed_poll(f"{ctx.activity_type} (activity_id={ctx.activity_id})")
+                else:
+                    deadline.update(response.approval_expiration_time)
+                deadline.check()
+        except (ApprovalExpiredError, ApprovalRejectedError, ApprovalTimeoutError) as exc:
             with self._lock:
                 turn.decisions[self._identity(ctx)[2]] = (result, exc)
             raise
@@ -108,18 +117,30 @@ class ActivityApprovalWaiter:
     def _approved(response: ApprovalResult | None, ctx: ActivityContext) -> bool:
         if response is None:
             return False
+        # Allow before expired, as in hitl.poll_until_decision (PROD-1246).
+        if response.verdict is Verdict.ALLOW:
+            return True
         if response.expired:
             raise ApprovalExpiredError(f"Approval expired for {ctx.activity_type}")
         if response.verdict in (Verdict.BLOCK, Verdict.HALT):
             raise ApprovalRejectedError(
                 response.reason or f"Approval rejected for {ctx.activity_type}"
             )
-        return response.verdict is Verdict.ALLOW
+        return False
+
+    def _deadline(self, result: EvaluationResult, ctx: ActivityContext) -> ApprovalDeadline:
+        what = f"{ctx.activity_type} (activity_id={ctx.activity_id})"
+        return ApprovalDeadline(self._config, result.approval_expiration_time, what)
+
+    def _refuse_when_disabled(self, ctx: ActivityContext) -> None:
+        refuse_when_disabled(self._config, f"{ctx.activity_type} (activity_id={ctx.activity_id})")
 
     async def wait(self, result: EvaluationResult, ctx: ActivityContext) -> None:
+        self._refuse_when_disabled(ctx)
         turn = self._turn(ctx)
         if self._reuse_decision(turn, ctx, result):
             return
+        deadline = self._deadline(result, ctx)
         while True:
             self._check_cancelled(turn)
             try:
@@ -127,11 +148,12 @@ class ActivityApprovalWaiter:
             except Exception as exc:
                 _raise_core_error(exc)
             self._check_cancelled(turn)
-            if self._record_response(turn, ctx, result, response):
+            if self._record_response(turn, ctx, result, response, deadline):
                 return
-            await asyncio.sleep(self._config.poll_interval_ms / 1000.0)
+            await asyncio.sleep(deadline.pause(self._config.poll_interval_ms / 1000.0))
 
     def wait_sync(self, result: EvaluationResult, ctx: ActivityContext) -> None:
+        self._refuse_when_disabled(ctx)
         turn = self._turn(ctx)
         if self._reuse_decision(turn, ctx, result):
             return
@@ -144,6 +166,7 @@ class ActivityApprovalWaiter:
                 "A synchronous operation requiring approval cannot wait on the event-loop "
                 "thread. Use its async API or run it with asyncio.to_thread()."
             )
+        deadline = self._deadline(result, ctx)
         while True:
             self._check_cancelled(turn)
             try:
@@ -151,6 +174,6 @@ class ActivityApprovalWaiter:
             except Exception as exc:
                 _raise_core_error(exc)
             self._check_cancelled(turn)
-            if self._record_response(turn, ctx, result, response):
+            if self._record_response(turn, ctx, result, response, deadline):
                 return
-            turn.cancelled.wait(self._config.poll_interval_ms / 1000.0)
+            turn.cancelled.wait(deadline.pause(self._config.poll_interval_ms / 1000.0))

@@ -56,13 +56,37 @@ def test_expired_flag_preserved() -> None:
 
 
 @pytest.mark.asyncio
-async def test_expired_allow_shaped_still_raises_expired(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Expired-first: an expired approval must raise even when allow-shaped.
+async def test_expired_allow_shaped_is_approved(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow-first: an allow that arrives together with ``expired`` is approved.
 
-    Locks the ordering — the poll loop checks ``expired`` before ``ALLOW`` — so
-    an approval that lapsed but happens to carry an allow verdict can never be
-    treated as approved.
+    This used to lock the opposite order (expired before ALLOW), so that a
+    lapsed approval carrying allow never counted. But Core reports the
+    approval's ``approval_expiration_time`` with every poll answer, including
+    after the decision, and the wait wakes exactly at that expiry: an approval
+    given in the last poll interval then reads allow plus expired and was lost.
+    PROD-1246 and the base SDK (``BaseAdapter.handle_approval`` checks
+    ``allow_shaped`` first) treat it as approved; only Core decides whether an
+    approve click after expiry is accepted.
     """
+
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("openbox_langgraph.hitl.asyncio.sleep", _no_sleep)
+    await poll_until_decision(
+        _ExpiredAllowClient(),  # type: ignore[arg-type]
+        HITLPollParams(workflow_id="w", run_id="r", activity_id="a", activity_type="tool_call"),
+        HITLConfig(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_expired_pending_still_raises_expired(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An expired approval with no allow ends the wait as expired."""
+
+    class _ExpiredPendingClient:
+        async def poll_approval(self, params: object) -> ApprovalResponse:
+            return ApprovalResponse(verdict=Verdict.REQUIRE_APPROVAL, expired=True)
 
     async def _no_sleep(_seconds: float) -> None:
         return None
@@ -70,7 +94,7 @@ async def test_expired_allow_shaped_still_raises_expired(monkeypatch: pytest.Mon
     monkeypatch.setattr("openbox_langgraph.hitl.asyncio.sleep", _no_sleep)
     with pytest.raises(ApprovalExpiredError):
         await poll_until_decision(
-            _ExpiredAllowClient(),  # type: ignore[arg-type]
+            _ExpiredPendingClient(),  # type: ignore[arg-type]
             HITLPollParams(workflow_id="w", run_id="r", activity_id="a", activity_type="tool_call"),
             HITLConfig(),
         )
