@@ -1,7 +1,9 @@
 """The best-effort close of a turn stopped before its graph ran.
 
-Core decodes ``WorkflowCompleted.error`` as ErrorInfo (``{type, message}``); a
-bare string is rejected with HTTP 400. And because the turn already stopped, a
+It is a WorkflowFailed: Core records the session as failed/blocked/halted only
+on WorkflowFailed, and shows a WorkflowCompleted as completed. Core decodes its
+``error`` as ErrorInfo (``{type, message}``); a bare string is rejected with
+HTTP 400. And because the turn already stopped, a
 close Core cannot take lets no action run: it must never raise the
 "action allowed without policy evaluation (fail_open)" alarm.
 """
@@ -50,7 +52,7 @@ def _core(close_status: int):
     def respond(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content or b"{}")
         sent.append(body)
-        if body.get("event_type") == "WorkflowCompleted":
+        if body.get("event_type") == "WorkflowFailed":
             if close_status == 200:
                 return httpx.Response(200, json={"verdict": "allow"})
             return httpx.Response(close_status, json={"code": close_status, "message": "rejected"})
@@ -105,8 +107,8 @@ async def test_close_sends_error_as_error_info(monkeypatch, caplog, path):
             await handler._core_runtime.aclose()
 
     assert effects == []
-    closes = [b for b in sent if b.get("event_type") == "WorkflowCompleted"]
-    assert len(closes) == 1
+    closes = [b for b in sent if b.get("event_type") in ("WorkflowCompleted", "WorkflowFailed")]
+    assert [b["event_type"] for b in closes] == ["WorkflowFailed"]
     assert closes[0]["status"] == "failed"
     error = closes[0]["error"]
     assert error["type"] == "GovernanceBlockedError"
@@ -131,7 +133,7 @@ async def test_failed_close_never_raises_the_fail_open_alarm(
             await handler._core_runtime.aclose()
 
     assert effects == []
-    assert any(b.get("event_type") == "WorkflowCompleted" for b in sent)
+    assert any(b.get("event_type") == "WorkflowFailed" for b in sent)
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
     assert not [m for m in errors if "OpenBox governance unavailable" in m], errors
     assert any(

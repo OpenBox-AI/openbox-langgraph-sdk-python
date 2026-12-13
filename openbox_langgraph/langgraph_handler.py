@@ -434,7 +434,7 @@ class OpenBoxLangGraphHandler:
         Unlike the callback handler (which LangGraph's runner silently swallows),
         exceptions raised here propagate directly to the ainvoke/astream_governed
         caller. When the turn stops after WorkflowStarted went out, a best-effort
-        WorkflowCompleted(failed) closes it first.
+        WorkflowFailed closes it first.
         """
         workflow_started_sent = False
         human_texts = _human_message_texts(input)
@@ -559,14 +559,17 @@ class OpenBoxLangGraphHandler:
             raise GovernanceHaltError(str(e)) from e
 
     async def _close_stopped_turn(self, workflow_id: str, run_id: str, error: Exception) -> None:
-        """Best-effort WorkflowCompleted(failed) for a turn stopped before its graph ran.
+        """Best-effort WorkflowFailed for a turn stopped before its graph ran.
 
-        Core may already have closed the session (a HALT does) and reject this
-        event; that must never replace the stop the caller is owed.
+        WorkflowFailed, as the base SDK and the other framework SDKs send for a
+        stopped run: Core records the session as failed/blocked/halted, with the
+        stop's detail, only on WorkflowFailed (a WorkflowCompleted shows it as
+        completed). Core may already have closed the session (a HALT does) and
+        reject this event; that must never replace the stop the caller is owed.
         """
         wf_end = LangChainGovernanceEvent(
             source="workflow-telemetry",
-            event_type="WorkflowCompleted",
+            event_type="WorkflowFailed",
             workflow_id=workflow_id,
             run_id=run_id,
             workflow_type=self._config.agent_name or "LangGraphRun",

@@ -25,11 +25,13 @@
   expiry with every answer and the wait wakes at it, so an approval given in the
   last poll interval used to end as `ApprovalExpiredError`.
 - A stop raised by WorkflowStarted's own evaluation (a refusal, a malformed answer,
-  an outage under `fail_closed`) now closes the run with WorkflowCompleted(failed).
+  an outage under `fail_closed`) now closes the run.
 - `is_hitl_applicable("graph_root_start")` now returns True: a REQUIRE_APPROVAL
   on an entry event waits for a decision instead of raising
   `GovernanceBlockedError`.
-- The closing `WorkflowCompleted` of a stopped turn sends `error` as
+- A turn stopped before its graph ran is closed with `WorkflowFailed`, as the
+  base SDK and the other framework SDKs close a stopped run, so Core records the
+  session as failed, blocked or halted instead of completed. Its `error` is
   `{type, message}`, which Core accepts. If Core cannot take it, a WARNING is
   logged, never the fail-open alarm: no action ran.
 - Give hooks inside a tool the same `activity_input` list as the tool's

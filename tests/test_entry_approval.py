@@ -245,7 +245,7 @@ async def test_entry_stop_verdict_raises_before_the_graph(governed, event_type, 
     assert effects == []
     assert not note.exists()
     assert "ActivityStarted" not in core.types()
-    closed = [p for p in core.sent if p["event_type"] == "WorkflowCompleted"]
+    closed = [p for p in core.sent if p["event_type"] == "WorkflowFailed"]
     # A session the SDK opened is closed; a stopped signal never opened one.
     assert len(closed) == (event_type == "WorkflowStarted")
 
@@ -269,7 +269,7 @@ async def test_workflow_started_that_raises_still_closes_the_run(governed, failu
 
     assert effects == []
     assert not note.exists()
-    assert core.types() == ["SignalReceived", "WorkflowStarted", "WorkflowCompleted"]
+    assert core.types() == ["SignalReceived", "WorkflowStarted", "WorkflowFailed"]
     assert core.sent[-1]["status"] == "failed"
 
 
@@ -284,12 +284,12 @@ async def test_workflow_started_approval_waits_then_rejection_closes_the_turn(go
         await asyncio.wait_for(task, 2)
     assert effects == []
     assert not note.exists()
-    assert core.types() == ["SignalReceived", "WorkflowStarted", "WorkflowCompleted"]
+    assert core.types() == ["SignalReceived", "WorkflowStarted", "WorkflowFailed"]
     assert core.sent[-1]["status"] == "failed"
 
 
 async def test_pre_screen_block_raises_without_a_closing_event(governed):
-    """A stop must raise even when the closing WorkflowCompleted is disabled."""
+    """A stop must raise even when the closing event is disabled."""
     handler, core, effects, _ = governed(
         {"ActivityStarted": EvaluationResult(verdict=Verdict.BLOCK, reason="bad prompt")},
         send_chain_end_event=False,
@@ -298,7 +298,7 @@ async def test_pre_screen_block_raises_without_a_closing_event(governed):
     with pytest.raises(GovernanceBlockedError, match="bad prompt"):
         await asyncio.wait_for(run(handler), 2)
     assert effects == []
-    assert "WorkflowCompleted" not in core.types()
+    assert not {"WorkflowCompleted", "WorkflowFailed"} & set(core.types())
 
 
 async def test_action_block_after_approved_entry_is_recovered_by_the_graph(governed):

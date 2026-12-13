@@ -232,7 +232,7 @@ See `test-agent/README.md` for setup and run instructions.
 | `skip_chain_types` | `set[str]` | `set()` | Chain node names to skip |
 | `skip_tool_types` | `set[str]` | `set()` | Tool names to skip entirely |
 | `send_chain_start_event` | `bool` | `True` | Send `WorkflowStarted` event |
-| `send_chain_end_event` | `bool` | `True` | Send `WorkflowCompleted` event |
+| `send_chain_end_event` | `bool` | `True` | Send `WorkflowCompleted` event (`WorkflowFailed` for a turn stopped before its graph ran) |
 | `send_llm_start_event` | `bool` | `True` | Send `LLMStarted` event (enables prompt guardrails) |
 | `send_llm_end_event` | `bool` | `True` | Send `LLMCompleted` event |
 | `enable_telemetry` | `bool` | `True` | Enable hook governance (HTTP, DB, file I/O) |
