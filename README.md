@@ -138,7 +138,7 @@ That's it. Your agent now sends governance events to OpenBox on every tool call,
 
 ### IAM v3 workload identity
 
-IAM v3 is provided by `openbox-sdk-python` (this package requires `>=1.4.1`). The existing
+IAM v3 is provided by `openbox-sdk-python` (this package requires `>=1.5.0`). The existing
 `openbox-langchain-sdk-python` dependency remains at `>=1.0.0`; its callbacks
 use the same base runtime as the LangGraph handler and operation hooks.
 
@@ -174,7 +174,7 @@ implicit ALLOW or pending approval results. `validate=False` skips the startup
 network check only: the key is still validated locally, and runtime requests
 still authenticate.
 
-With `openbox-sdk-python>=1.4.1` (required), a deliberate refusal from Core
+With `openbox-sdk-python>=1.5.0` (required), a deliberate refusal from Core
 (HTTP 401/402/403, or a body with `refusal: true`, such as
 `EVALUATION_CAP_REACHED`) always blocks, whatever `on_api_error` says, and is
 never retried — on the default handler and on a standalone `GovernanceClient`.

@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 
-- Require `openbox-sdk-python>=1.4.1` (the release with refusals, outage
+- Require `openbox-sdk-python>=1.5.0` (the release with refusals, outage
   retries and strict verdict parsing). The default handler evaluates through it,
   so the refusal, retry, fail-open logging and verdict rules below hold there
   only with that release.
