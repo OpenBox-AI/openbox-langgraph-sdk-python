@@ -25,7 +25,7 @@ class _HaltingClient:
             return GovernanceVerdictResponse.from_dict(
                 {"verdict": "halt", "reason": "banned words"}
             )
-        if event.event_type == "WorkflowCompleted":
+        if event.event_type == "WorkflowFailed":
             raise OpenBoxNetworkError("Governance API error: HTTP 400")
         return None
 
@@ -51,7 +51,7 @@ async def test_halt_survives_rejected_closing_event():
     with pytest.raises(GovernanceHaltError, match="banned words"):
         await handler._pre_screen_input(PROMPT, "wf-1", "run-1")
 
-    assert client.sent[-1] == "WorkflowCompleted"
+    assert client.sent[-1] == "WorkflowFailed"
 
 
 async def test_halt_raised_when_closing_event_disabled():
@@ -60,4 +60,4 @@ async def test_halt_raised_when_closing_event_disabled():
     with pytest.raises(GovernanceHaltError, match="banned words"):
         await handler._pre_screen_input(PROMPT, "wf-1", "run-1")
 
-    assert "WorkflowCompleted" not in client.sent
+    assert "WorkflowFailed" not in client.sent
