@@ -136,13 +136,13 @@ def merge_config(partial: dict[str, Any] | None = None) -> GovernanceConfig:
     if isinstance(hitl_partial, HITLConfig):
         hitl = hitl_partial
     else:
-        # Accept poll_interval_ms or poll_interval_s; same for max_wait
         hitl = HITLConfig(
             enabled=hitl_partial.get("enabled", DEFAULT_HITL_CONFIG.enabled),
             poll_interval_ms=hitl_partial.get(
                 "poll_interval_ms", DEFAULT_HITL_CONFIG.poll_interval_ms
             ),
             skip_tool_types=set(hitl_partial.get("skip_tool_types", [])),
+            max_wait_ms=hitl_partial.get("max_wait_ms", DEFAULT_HITL_CONFIG.max_wait_ms),
         )
 
     def _to_set(v: Any) -> set[str]:

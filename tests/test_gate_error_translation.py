@@ -8,16 +8,17 @@ deterministically:
 - client-synthesized fail-open fallback -> None (keeps the pre-screen-None ->
   callback re-evaluation -> PII-redaction path firing);
 - ``GovernanceAPIError`` (network failure) -> ``OpenBoxNetworkError``;
-- ``ContractError`` (a malformed envelope = an SDK-side mapping bug) -> None
-  (fail-open telemetry-drop, independent of ``on_api_error`` — an SDK defect must
-  not block a user's graph at the trust boundary);
-- any OTHER error (e.g. a malformed Core 200 body the base parser can't decode)
-  -> routed through the ``on_api_error`` policy like the legacy transport:
-  fail_open -> None (never crash the graph), fail_closed -> OpenBoxNetworkError;
+- ``ContractError`` (a malformed envelope = an SDK-side mapping bug) -> logged at
+  ERROR and raised as ``OpenBoxConfigError``: an event Core never evaluated
+  never lets its action through, whatever ``on_api_error`` says;
+- any OTHER error is not an outage: it propagates unchanged (fails closed),
+  logged at ERROR, under both policies;
 - a real BLOCK result -> an enforced verdict, never collapsed to None.
 """
 
 from __future__ import annotations
+
+import logging
 
 import pytest
 from openbox_core.contracts.results import EvaluationResult
@@ -77,7 +78,7 @@ class _Gate:
 )
 async def test_auth_and_configuration_errors_never_become_fallback_allow(error, expected):
     with pytest.raises(expected):
-        await _gate_evaluate(_Gate(exc=error), _event(), "fail_open")
+        await _gate_evaluate(_Gate(exc=error), _event())
 
 
 async def test_rejected_gate_event_is_not_deduplicated_into_allow() -> None:
@@ -91,46 +92,42 @@ async def test_rejected_gate_event_is_not_deduplicated_into_allow() -> None:
             await client.evaluate_event(_event())
 
 
-@pytest.mark.asyncio
-async def test_contract_error_drops_to_none_even_under_fail_closed() -> None:
+async def test_contract_error_is_logged_and_never_allows(caplog) -> None:
     gate = _Gate(exc=ContractError("malformed envelope"))
-    resp = await _gate_evaluate(gate, _event(), "fail_closed")  # type: ignore[arg-type]
-    assert resp is None
+    with caplog.at_level(logging.ERROR), pytest.raises(OpenBoxConfigError):
+        await _gate_evaluate(gate, _event())  # type: ignore[arg-type]
+    assert any(
+        r.levelno == logging.ERROR and "invalid governance event" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 @pytest.mark.asyncio
 async def test_governance_api_error_becomes_langgraph_network_error() -> None:
     gate = _Gate(exc=GovernanceAPIError("core unreachable"))
     with pytest.raises(OpenBoxNetworkError):
-        await _gate_evaluate(gate, _event(), "fail_closed")  # type: ignore[arg-type]
+        await _gate_evaluate(gate, _event())  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
 async def test_client_synthesized_fallback_collapses_to_none() -> None:
     gate = _Gate(result=EvaluationResult.fallback_allow("network fallback"))
-    resp = await _gate_evaluate(gate, _event(), "fail_open")  # type: ignore[arg-type]
+    resp = await _gate_evaluate(gate, _event())  # type: ignore[arg-type]
     assert resp is None
 
 
-@pytest.mark.asyncio
-async def test_unexpected_error_fail_open_returns_none() -> None:
-    # A malformed Core 200 body raises a non-network error deep in the base
-    # parser; under fail_open it must degrade to None, never crash the graph.
-    gate = _Gate(exc=ValueError("malformed 200 body"))
-    resp = await _gate_evaluate(gate, _event(), "fail_open")  # type: ignore[arg-type]
-    assert resp is None
-
-
-@pytest.mark.asyncio
-async def test_unexpected_error_fail_closed_raises_network_error() -> None:
-    gate = _Gate(exc=ValueError("malformed 200 body"))
-    with pytest.raises(OpenBoxNetworkError):
-        await _gate_evaluate(gate, _event(), "fail_closed")  # type: ignore[arg-type]
+async def test_unexpected_error_is_never_failed_open(caplog) -> None:
+    # The base SDK raises a non-httpx send error on purpose so it fails closed;
+    # it must never be laundered into None (an implicit ALLOW).
+    gate = _Gate(exc=ValueError("not an outage"))
+    with caplog.at_level(logging.ERROR), pytest.raises(ValueError):
+        await _gate_evaluate(gate, _event())  # type: ignore[arg-type]
+    assert any("action blocked" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
 async def test_real_block_result_is_enforced() -> None:
     blocked = EvaluationResult(verdict=CoreVerdict.BLOCK, reason="policy", raw={"verdict": "block"})
-    resp = await _gate_evaluate(_Gate(result=blocked), _event(), "fail_open")  # type: ignore[arg-type]
+    resp = await _gate_evaluate(_Gate(result=blocked), _event())  # type: ignore[arg-type]
     assert resp is not None
     assert resp.verdict == Verdict.BLOCK

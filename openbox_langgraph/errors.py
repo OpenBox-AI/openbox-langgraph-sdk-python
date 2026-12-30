@@ -36,11 +36,30 @@ class OpenBoxInsecureURLError(OpenBoxError):
 def _raise_core_error(exc: Exception) -> NoReturn:
     """Keep base-SDK auth/configuration failures in this SDK's public hierarchy."""
     from openbox_core.errors import GovernanceAPIError as CoreGovernanceAPIError
+    from openbox_core.errors import GovernanceBlockedError as CoreGovernanceBlockedError
+    from openbox_core.errors import GovernanceHaltError as CoreGovernanceHaltError
     from openbox_core.errors import OpenBoxAuthError as CoreOpenBoxAuthError
     from openbox_core.errors import OpenBoxConfigError as CoreOpenBoxConfigError
     from openbox_core.errors import OpenBoxNetworkError as CoreOpenBoxNetworkError
     from openbox_core.errors import OpenBoxSigningError as CoreOpenBoxSigningError
 
+    if isinstance(exc, CoreGovernanceBlockedError):
+        # First: a refusal stays a block, whatever auth class it also carries.
+        status = getattr(exc, "status_code", None)
+        blocked: GovernanceBlockedError
+        if status in (401, 403):
+            # The base SDK chains its typed auth error as the refusal's cause.
+            auth = exc if isinstance(exc, CoreOpenBoxAuthError) else exc.__cause__
+            if isinstance(auth, CoreOpenBoxSigningError):
+                blocked = GovernanceSigningRefusedError(str(exc), auth.reason_code)
+            else:
+                blocked = GovernanceAuthRefusedError(str(exc))
+        else:
+            blocked = GovernanceBlockedError(str(exc))
+        # A refusal from Core keeps its code, status and upgrade link.
+        for name in ("refusal_reason", "status_code", "upgrade_url"):
+            setattr(blocked, name, getattr(exc, name, None))
+        raise blocked from exc
     if isinstance(exc, CoreOpenBoxSigningError):
         raise OpenBoxSigningError(str(exc), exc.reason_code) from exc
     if isinstance(exc, CoreOpenBoxAuthError):
@@ -49,11 +68,18 @@ def _raise_core_error(exc: Exception) -> NoReturn:
         raise OpenBoxNetworkError(str(exc)) from exc
     if isinstance(exc, CoreOpenBoxConfigError):
         raise OpenBoxConfigError(str(exc)) from exc
+    if isinstance(exc, CoreGovernanceHaltError):
+        raise GovernanceHaltError(str(exc)) from exc
     raise exc
 
 
 class GovernanceBlockedError(OpenBoxError):
-    """Raised when governance returns a BLOCK or HALT verdict.
+    """Raised when governance returns a BLOCK or HALT verdict, or Core refuses
+    to evaluate (HTTP 401/402/403 or a ``refusal: true`` body).
+
+    For a refusal, ``refusal_reason`` carries Core's stable code (for example
+    ``EVALUATION_CAP_REACHED``), ``status_code`` the HTTP status and
+    ``upgrade_url`` the billing link when Core sends one.
 
     Supports two calling conventions:
 
@@ -75,6 +101,9 @@ class GovernanceBlockedError(OpenBoxError):
     ) -> None:
         from openbox_langgraph.types import Verdict  # lazy to avoid circular
 
+        self.refusal_reason: str | None = None
+        self.status_code: int | None = None
+        self.upgrade_url: str | None = None
         _HOOK_VERDICTS = ("block", "halt", "require_approval", "stop")
         is_hook_call = verdict_or_reason in _HOOK_VERDICTS
 
@@ -101,6 +130,22 @@ class GovernanceBlockedError(OpenBoxError):
                 else risk_score
             )
             super().__init__(verdict_or_reason)
+
+
+class GovernanceAuthRefusedError(GovernanceBlockedError, OpenBoxAuthError):
+    """Core refused the credentials (HTTP 401/403).
+
+    A refusal, so it blocks like any ``GovernanceBlockedError``; it is also the
+    ``OpenBoxAuthError`` callers caught for a rejected key before refusals existed.
+    """
+
+
+class GovernanceSigningRefusedError(GovernanceAuthRefusedError, OpenBoxSigningError):
+    """A 401/403 refusal of a signed identity; ``reason_code`` is Core's reason."""
+
+    def __init__(self, message: str, reason_code: str | None = None) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 class GovernanceHaltError(OpenBoxError):
