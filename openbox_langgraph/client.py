@@ -24,10 +24,10 @@ from openbox_core.client import (
 )
 from openbox_core.contracts.results import EvaluationResult, parse_wire_verdict
 from openbox_core.contracts.results import Verdict as _CoreVerdict
+from openbox_core.errors import REFUSAL_STATUS_CODES, classify_refusal
 from openbox_core.errors import ContractError as _CoreContractError
 from openbox_core.errors import GovernanceAPIError as _CoreGovernanceAPIError
 from openbox_core.errors import OpenBoxError as _CoreOpenBoxError
-from openbox_core.errors import classify_refusal
 
 from openbox_langgraph.core_events import to_envelope
 from openbox_langgraph.errors import (
@@ -653,7 +653,22 @@ class GovernanceClient:
             headers = self._credentials(path, body)
             if path == _EVALUATE_PATH:
                 headers[IDEMPOTENCY_HEADER] = headers[REQUEST_ID_HEADER] = idempotency_key
-            return await client.post(url, headers=headers, content=body, timeout=timeout)
+            request = client.build_request(
+                "POST", url, headers=headers, content=body, timeout=timeout
+            )
+            response = await client.send(request, stream=True)
+            try:
+                await response.aread()
+            except Exception:
+                # A dropped body cannot turn a known refusal into an outage.
+                if response.status_code in REFUSAL_STATUS_CODES:
+                    return httpx.Response(response.status_code, request=request)
+                raise
+            finally:
+                # Cancellation at the approval deadline can interrupt a read.
+                with contextlib.suppress(Exception):
+                    await response.aclose()
+            return response
 
         try:
             response = await asend_with_outage_retry(send, self._timeout)
@@ -672,7 +687,19 @@ class GovernanceClient:
             headers = self._credentials(path, body)
             if path == _EVALUATE_PATH:
                 headers[IDEMPOTENCY_HEADER] = headers[REQUEST_ID_HEADER] = idempotency_key
-            return client.post(url, headers=headers, content=body, timeout=timeout)
+            request = client.build_request(
+                "POST", url, headers=headers, content=body, timeout=timeout
+            )
+            response = client.send(request, stream=True)
+            try:
+                response.read()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    response.close()
+                if response.status_code in REFUSAL_STATUS_CODES:
+                    return httpx.Response(response.status_code, request=request)
+                raise
+            return response
 
         try:
             response = send_with_outage_retry(send, self._timeout)

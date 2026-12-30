@@ -177,6 +177,52 @@ async def test_hard_cap_ends_a_pending_entry_wait(monkeypatch):
     assert effects == []
 
 
+@pytest.mark.parametrize("interval_ms", [1, 1000])
+async def test_entry_never_accepts_an_allow_after_the_cap(monkeypatch, interval_ms):
+    effects: list[str] = []
+    polls: list[int] = []
+
+    def late_allow():
+        polls.append(1)
+        # Even a transport that blocks the loop can return after the timer is due.
+        time.sleep(0.08)
+        return httpx.Response(200, json={"verdict": "allow"})
+
+    respond = _core(_is_signal, {"approval_expiration_time": _expires_in(3600)}, late_allow)
+    handler = _handler(
+        monkeypatch, respond, "default", effects,
+        hitl={"poll_interval_ms": interval_ms, "max_wait_ms": 40},
+    )
+    with pytest.raises(GovernanceHaltError) as caught:
+        await _run(handler)
+    assert isinstance(caught.value.__cause__, ApprovalTimeoutError)
+    assert polls == ([1] if interval_ms == 1 else [])
+    assert effects == []
+
+
+@pytest.mark.parametrize("async_tool", [False, True], ids=["sync-tool", "async-tool"])
+async def test_tool_never_runs_on_a_late_allow(monkeypatch, async_tool):
+    def tool_start(body):
+        return (
+            body.get("event_type") == "ActivityStarted"
+            and body.get("activity_type") == "send_report"
+        )
+
+    def late_allow():
+        time.sleep(0.08)
+        return httpx.Response(200, json={"verdict": "allow"})
+
+    effects: list[str] = []
+    respond = _core(tool_start, {"approval_expiration_time": _expires_in(3600)}, late_allow)
+    handler = _handler(
+        monkeypatch, respond, "default", effects, async_tool=async_tool,
+        hitl={"max_wait_ms": 40},
+    )
+    with pytest.raises(OpenBoxError):
+        await _run(handler)
+    assert "tool" not in effects
+
+
 async def test_without_a_core_expiry_the_fallback_ends_the_wait(monkeypatch):
     monkeypatch.setattr("openbox_langgraph.hitl._FALLBACK_MAX_WAIT_S", 0.2)
     effects: list[str] = []

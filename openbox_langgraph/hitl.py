@@ -5,8 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TypeVar
 
 from openbox_langgraph.client import ApprovalPollParams, GovernanceClient
 from openbox_langgraph.errors import (
@@ -18,6 +22,10 @@ from openbox_langgraph.errors import (
 from openbox_langgraph.types import HITLConfig, Verdict, verdict_should_stop
 
 _logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+# The synchronous Core client has no per-poll timeout. Bound the number of
+# outstanding reads even when the caller stops waiting before the transport.
+_POLL_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="openbox-approval")
 
 # ponytail: only when Core reported no approval expiry and no max_wait_ms is set,
 # so an approval with no known lifetime cannot hang the run.
@@ -67,9 +75,60 @@ class ApprovalDeadline:
         """Raise once the approval has expired or the wait limit is spent."""
         if self._expires_at is not None and time.time() >= self._expires_at:
             raise ApprovalExpiredError(f"Approval expired for {self._what}")
+        self._remaining_s()
+
+    def _remaining_s(self) -> float | None:
+        """Only the caller's budget. Core may still return a decision at expiry."""
         limit = self._limit_s()
-        if limit is not None and time.monotonic() - self._started >= limit:
+        if limit is None:
+            return None
+        remaining = self._started + limit - time.monotonic()
+        if remaining <= 0:
             raise ApprovalTimeoutError(limit * 1000.0)
+        return remaining
+
+    async def poll(self, request: Callable[[], Awaitable[_T]]) -> _T:
+        remaining = self._remaining_s()
+        if remaining is None:
+            return await request()
+        timer = asyncio.timeout(remaining)
+        try:
+            async with timer:
+                response = await request()
+        except TimeoutError as exc:
+            if not timer.expired():
+                raise
+            raise ApprovalTimeoutError(self._limit_ms()) from exc
+        # A blocked event loop or a transport that ignored cancellation can
+        # return a late ALLOW before the event loop delivers the timeout.
+        self._remaining_s()
+        return response
+
+    def poll_sync(self, request: Callable[[], _T]) -> _T:
+        if self._remaining_s() is None:
+            return request()
+
+        def send() -> _T:
+            self._remaining_s()  # The call may have waited in the executor queue.
+            return request()
+
+        future = _POLL_EXECUTOR.submit(copy_context().run, send)
+        try:
+            response = future.result(timeout=self._remaining_s())
+        except TimeoutError as exc:
+            if future.done():
+                self._remaining_s()
+                raise
+            raise ApprovalTimeoutError(self._limit_ms()) from exc
+        finally:
+            future.cancel()  # Discard queued work; a running read cannot release the tool.
+        self._remaining_s()
+        return response
+
+    def _limit_ms(self) -> float:
+        limit = self._limit_s()
+        assert limit is not None
+        return limit * 1000.0
 
     def pause(self, poll_interval_s: float) -> float:
         """Seconds to the next poll, waking exactly at the expiry or the limit."""
@@ -134,16 +193,14 @@ async def poll_until_decision(
     what = f"{params.activity_type} (activity_id={params.activity_id})"
     refuse_when_disabled(config, what)
     deadline = ApprovalDeadline(config, expires_at, what)
+    poll_params = ApprovalPollParams(
+        workflow_id=params.workflow_id,
+        run_id=params.run_id,
+        activity_id=params.activity_id,
+    )
     while True:
         await asyncio.sleep(deadline.pause(config.poll_interval_ms / 1000.0))
-
-        response = await client.poll_approval(
-            ApprovalPollParams(
-                workflow_id=params.workflow_id,
-                run_id=params.run_id,
-                activity_id=params.activity_id,
-            )
-        )
+        response = await deadline.poll(lambda: client.poll_approval(poll_params))
 
         if response is None:
             log_failed_poll(what)

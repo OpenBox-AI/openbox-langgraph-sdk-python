@@ -86,6 +86,12 @@ class ActivityApprovalWaiter:
             raise decision[1]
         return True
 
+    def _record_stop(
+        self, turn: _ApprovalTurn, ctx: ActivityContext, result: EvaluationResult, exc: _Stop
+    ) -> None:
+        with self._lock:
+            turn.decisions[self._identity(ctx)[2]] = (result, exc)
+
     def _record_response(
         self,
         turn: _ApprovalTurn,
@@ -104,8 +110,7 @@ class ActivityApprovalWaiter:
                     deadline.update(response.approval_expiration_time)
                 deadline.check()
         except (ApprovalExpiredError, ApprovalRejectedError, ApprovalTimeoutError) as exc:
-            with self._lock:
-                turn.decisions[self._identity(ctx)[2]] = (result, exc)
+            self._record_stop(turn, ctx, result, exc)
             raise
         if not approved:
             return False
@@ -144,7 +149,12 @@ class ActivityApprovalWaiter:
         while True:
             self._check_cancelled(turn)
             try:
-                response = await self._client.apoll_approval(*self._identity(ctx))
+                response = await deadline.poll(
+                    lambda: self._client.apoll_approval(*self._identity(ctx))
+                )
+            except ApprovalTimeoutError as exc:
+                self._record_stop(turn, ctx, result, exc)
+                raise
             except Exception as exc:
                 _raise_core_error(exc)
             self._check_cancelled(turn)
@@ -170,7 +180,12 @@ class ActivityApprovalWaiter:
         while True:
             self._check_cancelled(turn)
             try:
-                response = self._client.poll_approval(*self._identity(ctx))
+                response = deadline.poll_sync(
+                    lambda: self._client.poll_approval(*self._identity(ctx))
+                )
+            except ApprovalTimeoutError as exc:
+                self._record_stop(turn, ctx, result, exc)
+                raise
             except Exception as exc:
                 _raise_core_error(exc)
             self._check_cancelled(turn)

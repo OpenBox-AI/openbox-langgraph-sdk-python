@@ -1,6 +1,7 @@
 """Decision reuse, identity isolation, and fail-closed approval boundaries."""
 
 import asyncio
+import threading
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
@@ -11,17 +12,60 @@ from openbox_core.contracts.results import ApprovalResult, EvaluationResult, Ver
 from openbox_core.errors import OpenBoxAuthError as CoreAuthError
 
 from openbox_langgraph.activity_approval import ActivityApprovalWaiter
-from openbox_langgraph.errors import ApprovalRejectedError, OpenBoxAuthError, OpenBoxConfigError
+from openbox_langgraph.errors import (
+    ApprovalRejectedError,
+    ApprovalTimeoutError,
+    OpenBoxAuthError,
+    OpenBoxConfigError,
+)
 from openbox_langgraph.types import HITLConfig
 
 
-def setup_waiter():
+def setup_waiter(max_wait_ms=None):
     client = Mock(spec=EvaluationClient)
     client.apoll_approval = AsyncMock(return_value=ApprovalResult(verdict=Verdict.ALLOW))
     ctx = ActivityContext(workflow_id="workflow", run_id="run", activity_id="tool")
-    waiter = ActivityApprovalWaiter(client, HITLConfig(poll_interval_ms=1))
+    waiter = ActivityApprovalWaiter(client, HITLConfig(poll_interval_ms=1, max_wait_ms=max_wait_ms))
     waiter.begin_turn(ctx.workflow_id, ctx.run_id)
     return waiter, client, ctx
+
+
+@pytest.mark.parametrize("sync", [True, False])
+async def test_in_flight_timeout_is_final_for_the_same_evaluation(sync):
+    waiter, client, ctx = setup_waiter(max_wait_ms=50)
+    result = EvaluationResult(verdict=Verdict.REQUIRE_APPROVAL)
+    release = threading.Event()
+    finished = threading.Event()
+
+    def blocking_poll(*args):
+        release.wait(3)
+        finished.set()
+        return ApprovalResult(verdict=Verdict.ALLOW)
+
+    async def async_poll(*args):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    client.poll_approval.side_effect = blocking_poll
+    client.apoll_approval.side_effect = async_poll
+    try:
+        call = (
+            asyncio.to_thread(waiter.wait_sync, result, ctx) if sync else waiter.wait(result, ctx)
+        )
+        with pytest.raises(ApprovalTimeoutError):
+            await asyncio.wait_for(call, 1)
+        # Async reads are cancelled. A blocking sync read may still be in flight.
+        assert finished.is_set() == (not sync)
+    finally:
+        release.set()
+    assert await asyncio.to_thread(finished.wait, 1)
+    with pytest.raises(ApprovalTimeoutError):
+        await waiter.wait(result, ctx)
+    with pytest.raises(ApprovalTimeoutError):
+        waiter.wait_sync(result, ctx)
+    assert client.poll_approval.call_count + client.apoll_approval.await_count == 1
 
 
 async def test_only_the_exact_evaluation_reuses_a_decision():

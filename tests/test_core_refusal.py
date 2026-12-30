@@ -110,6 +110,31 @@ async def _run(handler: OpenBoxLangGraphHandler) -> None:
     )
 
 
+class _InterruptedBody(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __iter__(self):
+        yield b"{"
+        raise httpx.ReadTimeout("body interrupted")
+
+    async def __aiter__(self):
+        for chunk in self:
+            yield chunk
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+async def test_interrupted_refusal_blocks_once_on_both_transports(status):
+    handler_fn, requests = _responder(status, stream=_InterruptedBody())
+    client = _client(handler_fn)
+    try:
+        with pytest.raises(GovernanceBlockedError) as asynchronous:
+            await client.evaluate_event(_event())
+        with pytest.raises(GovernanceBlockedError) as synchronous:
+            client.evaluate_event_sync(_event())
+    finally:
+        await client.close()
+    assert asynchronous.value.status_code == synchronous.value.status_code == status
+    assert len(requests) == 2
+
+
 @pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
 async def test_quota_refusal_blocks_the_run_and_the_tool_never_runs(on_api_error):
     handler_fn, requests = _responder(402, json=QUOTA_BODY)

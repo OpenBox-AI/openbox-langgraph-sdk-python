@@ -37,8 +37,12 @@ class _AsyncClientStub:
         self.calls.append({"method": "GET", "url": url, **kwargs})
         return self.responses.pop(0)
 
-    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
-        self.calls.append({"method": "POST", "url": url, **kwargs})
+    def build_request(self, method: str, url: str, **kwargs: Any) -> httpx.Request:
+        self.calls.append({"method": method, "url": url, **kwargs})
+        return httpx.Request(method, url, content=kwargs["content"])
+
+    async def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
+        assert stream
         return _next_response(self.responses)
 
     async def aclose(self) -> None:
@@ -53,8 +57,12 @@ class _SyncClientStub:
         self.calls: list[dict[str, Any]] = []
         self.is_closed = False
 
-    def post(self, url: str, **kwargs: Any) -> httpx.Response:
-        self.calls.append({"method": "POST", "url": url, **kwargs})
+    def build_request(self, method: str, url: str, **kwargs: Any) -> httpx.Request:
+        self.calls.append({"method": method, "url": url, **kwargs})
+        return httpx.Request(method, url, content=kwargs["content"])
+
+    def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
+        assert stream
         return _next_response(self.responses)
 
     def close(self) -> None:
