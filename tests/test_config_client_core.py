@@ -20,6 +20,11 @@ from openbox_langgraph.errors import (
 from openbox_langgraph.types import LangChainGovernanceEvent, Verdict
 
 
+def _next_response(responses: list[httpx.Response]) -> httpx.Response:
+    """Play responses in order; the last one repeats (outage retries resend)."""
+    return responses.pop(0) if len(responses) > 1 else responses[0]
+
+
 class _AsyncClientStub:
     """Minimal async HTTP client stub for GovernanceClient tests."""
 
@@ -32,9 +37,13 @@ class _AsyncClientStub:
         self.calls.append({"method": "GET", "url": url, **kwargs})
         return self.responses.pop(0)
 
-    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
-        self.calls.append({"method": "POST", "url": url, **kwargs})
-        return self.responses.pop(0)
+    def build_request(self, method: str, url: str, **kwargs: Any) -> httpx.Request:
+        self.calls.append({"method": method, "url": url, **kwargs})
+        return httpx.Request(method, url, content=kwargs["content"])
+
+    async def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
+        assert stream
+        return _next_response(self.responses)
 
     async def aclose(self) -> None:
         self.is_closed = True
@@ -48,9 +57,13 @@ class _SyncClientStub:
         self.calls: list[dict[str, Any]] = []
         self.is_closed = False
 
-    def post(self, url: str, **kwargs: Any) -> httpx.Response:
-        self.calls.append({"method": "POST", "url": url, **kwargs})
-        return self.responses.pop(0)
+    def build_request(self, method: str, url: str, **kwargs: Any) -> httpx.Request:
+        self.calls.append({"method": method, "url": url, **kwargs})
+        return httpx.Request(method, url, content=kwargs["content"])
+
+    def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
+        assert stream
+        return _next_response(self.responses)
 
     def close(self) -> None:
         self.is_closed = True
@@ -243,7 +256,7 @@ async def test_poll_approval_parses_expired_and_allows_network_fail_open() -> No
 
 
 async def test_evaluate_raw_and_close() -> None:
-    async_stub = _AsyncClientStub([_response(200, {"ok": True})])
+    async_stub = _AsyncClientStub([_response(200, {"verdict": "allow"})])
     sync_stub = _SyncClientStub()
     client = GovernanceClient(api_url="https://core.openbox.test", api_key="obx_test_key")
     client._client = async_stub
@@ -252,6 +265,6 @@ async def test_evaluate_raw_and_close() -> None:
     result = await client.evaluate_raw({"event_type": "ActivityStarted"})
     await client.close()
 
-    assert result == {"ok": True}
+    assert result == {"verdict": "allow"}
     assert async_stub.is_closed
     assert sync_stub.is_closed
